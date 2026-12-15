@@ -1553,6 +1553,65 @@ test('Word preview keeps the main editor at least 480px wide on a standard 1280p
   expect(editorBox!.width).toBeGreaterThanOrEqual(480);
 });
 
+test('Markdown 正文随窗口变宽至上限，开关导出栏不会反向变宽', async ({ page }) => {
+  await page.setViewportSize({ width: 980, height: 680 });
+  await page.goto('/');
+  await openEditor(page);
+  await page.keyboard.insertText('# 阅读宽度\n\n' + '这是检查窗口缩放和侧栏开合时实际行宽的正文。'.repeat(8));
+  await page.getByRole('button', { name: '源码模式' }).click();
+  const paragraph = liveEditorContent(page).locator(':scope > p').first();
+  await expect(paragraph).toContainText('检查窗口缩放');
+
+  // 直接量段落。编辑器外壳占满窗口时，Vditor 仍可能把内层正文挤窄。
+  const readWidth = async () => {
+    const { width, left, right } = await paragraph.evaluate((element) => {
+      const pane = element.closest('.wysiwyg-editor-pane')!.getBoundingClientRect();
+      const rect = element.getBoundingClientRect();
+      return { width: rect.width, left: rect.left - pane.left, right: pane.right - rect.right };
+    });
+    expect(Math.abs(left - right)).toBeLessThanOrEqual(1);
+    return width;
+  };
+
+  const initial = await readWidth();
+  const heading = liveEditorContent(page).locator(':scope > h1').first();
+  const markerDisplay = () => heading.evaluate((h) => getComputedStyle(h, '::before').display);
+  expect(await markerDisplay()).toBe('none');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const medium = await readWidth();
+  await page.setViewportSize({ width: 1920, height: 900 });
+  const wide = await readWidth();
+  expect(await markerDisplay()).not.toBe('none');
+  expect(medium).toBeGreaterThanOrEqual(initial);
+  expect(wide).toBeGreaterThanOrEqual(medium);
+  expect(initial).toBeCloseTo(884, 0);
+  expect(wide).toBeCloseTo(960, 0);
+
+  for (const [name, selector] of [
+    ['Word 预览', '.word-preview-panel'],
+    ['HTML 预览', '.wechat-preview-panel'],
+  ]) {
+    const toggle = page.getByRole('button', { name, exact: true });
+    await toggle.click();
+    await expect(page.locator(selector)).toBeVisible();
+    // 此时剩余的中间栏仍比版心宽，段落应保持同宽。
+    expect(await readWidth()).toBeCloseTo(wide, 0);
+    await toggle.click();
+    await expect(page.locator(selector)).toHaveCount(0);
+    expect(await readWidth()).toBeCloseTo(wide, 0);
+  }
+
+  await page.getByRole('button', { name: '查看大纲' }).click();
+  await page.getByRole('button', { name: '固定大纲' }).click();
+  await expect(page.locator('.floating-toc.pinned')).toBeVisible();
+  expect(await readWidth()).toBeCloseTo(wide, 0);
+  await page.setViewportSize({ width: 980, height: 680 });
+  expect(await markerDisplay()).toBe('none');
+  expect(await readWidth()).toBeGreaterThanOrEqual(630);
+  await page.getByRole('button', { name: '取消固定大纲' }).click();
+  expect(await readWidth()).toBeCloseTo(initial, 0);
+});
+
 test('pinned outline and a wide Word preview keep the actual Markdown content readable', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
   await page.goto('/');

@@ -137,6 +137,27 @@ describe('ContextMenu 在文件管理器中显示（reveal in file manager）', 
     act(() => root.unmount());
     host.remove();
   });
+
+  it('canReload=true 时渲染「重新载入」并触发回调', () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const onReload = vi.fn();
+    const onClose = vi.fn();
+    act(() => {
+      root.render(<ContextMenu {...handlers} canReload onReload={onReload} onClose={onClose} x={10} y={10} />);
+    });
+
+    const items = host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+    expect(items.length).toBe(5);
+    expect(items[0].textContent).toContain('重新载入');
+    act(() => { items[0].click(); });
+    expect(onReload).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+    host.remove();
+  });
 });
 
 describe('ContextMenu 键盘导航', () => {

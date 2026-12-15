@@ -269,6 +269,14 @@ export function AppLayout() {
   useEffect(() => {
     activeTabIdRef.current = activeTabId;
   }, [activeTabId]);
+  const sessionTabsRef = useRef(session.tabs);
+  const externalSaveConflictsRef = useRef(new Map<string, string>());
+  const pendingExternalChangesRef = useRef(new Set<string>());
+  const [externalChangeBlocked, setExternalChangeBlocked] = useState(false);
+  const externalChangeBlockedRef = useRef(false);
+  useEffect(() => {
+    sessionTabsRef.current = session.tabs;
+  }, [session.tabs]);
   // Issue #68：保存确认对话框挂载状态。resolve 由 confirmCloseDirty 触发——
   // 它返回一个 Promise，把 resolve 回调暂存到 state，用户点按钮时回调兑现。
   const [pendingClose, setPendingClose] = useState<{
@@ -620,6 +628,14 @@ export function AppLayout() {
     }
     try {
       const updated = await saveFile(fileToSave);
+      if (externalSaveConflictsRef.current.get(activeTabId) === file.path) {
+        externalSaveConflictsRef.current.delete(activeTabId);
+        pendingExternalChangesRef.current.delete(activeTabId);
+        if (activeTabIdRef.current === activeTabId) {
+          externalChangeBlockedRef.current = false;
+          setExternalChangeBlocked(false);
+        }
+      }
       replaceFileIfUnchanged(activeTabId, file, updated);
       if (updated.path) setLastOpenedPath(updated.path);
     } catch (error) {
@@ -1153,56 +1169,84 @@ export function AppLayout() {
   // WysiwygEditorPane setValue；setValue 包在 ISS-189 的抑制窗口内，
   // 不会污染 dirty。
   //
-  // 防抖：150ms——atomic-replace 期间可能连发多事件，前端合并为一次 reload。
-  // 串行：reload 进行中（pendingReloadRef）忽略新事件，避免并发读盘。
-  const [externalChangeBlocked, setExternalChangeBlocked] = useState(false);
-  const externalChangeBlockedRef = useRef(false);
+  // 防抖：150ms——atomic-replace 期间可能连发多事件，前端按文件合并为一次 reload。
+  // 同一标签页的 reload 串行，不同标签页互不阻塞。
   const [manualReloadResult, setManualReloadResult] = useState<{ tabId: string; file: OpenedFile } | null>(null);
-  const debounceRef = useRef<number | null>(null);
-  const pendingReloadRef = useRef(false);
+  const debounceTimersRef = useRef(new Map<string, number>());
+  const pendingReloadTabsRef = useRef(new Set<string>());
+  const queuedReloadTabsRef = useRef(new Set<string>());
 
   useEffect(() => {
     if (!isTauriRuntime) return;
     if (!settings.autoReloadExternalChanges) return;
 
-    const clearDebounce = () => {
-      if (debounceRef.current !== null) {
-        window.clearTimeout(debounceRef.current);
-        debounceRef.current = null;
+    const clearDebounce = (path?: string) => {
+      if (path) {
+        const timer = debounceTimersRef.current.get(path);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          debounceTimersRef.current.delete(path);
+        }
+        return;
+      }
+      for (const timer of debounceTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      debounceTimersRef.current.clear();
+    };
+
+    const markExternalChange = (tabId: string, path: string) => {
+      externalSaveConflictsRef.current.set(tabId, path);
+      pendingExternalChangesRef.current.add(tabId);
+      if (activeTabIdRef.current === tabId) {
+        if (!externalChangeBlockedRef.current) {
+          externalChangeBlockedRef.current = true;
+          setExternalChangeBlocked(true);
+        }
       }
     };
 
-    const performReload = async () => {
-      if (pendingReloadRef.current) return;
-      pendingReloadRef.current = true;
-      // MAJOR-2：捕获启动 reload 时的 tabId，await openPath 后校验期间是否切走。
-      const targetTabId = session.activeTabId;
+    const reloadTab = async (tabId: string, expectedFile: OpenedFile) => {
+      if (pendingReloadTabsRef.current.has(tabId)) {
+        // 读盘期间又收到同一文件的新事件：记一次补读，避免快速连续写入
+        // 只读到中间版本后永远停在旧内容。
+        queuedReloadTabsRef.current.add(tabId);
+        return;
+      }
+      pendingReloadTabsRef.current.add(tabId);
       try {
         const { openPath } = await import('../services/fileService');
-        const current = session.tabs.find((t) => t.id === targetTabId);
-        const targetPath = current?.file.path ?? null;
-        if (!current || !targetPath) return;
-        const opened = await openPath(targetPath, settings.defaultEncoding);
-        // await 期间用户切走了 tab → 丢弃这次 reload，避免把 tab-A 内容写到 tab-B。
-        if (activeTabIdRef.current !== targetTabId) return;
+        const current = sessionTabsRef.current.find((t) => t.id === tabId);
+        if (!current || current.file !== expectedFile) return;
+        const opened = await openPath(expectedFile.path, settings.defaultEncoding);
+        const latest = sessionTabsRef.current.find((tab) => tab.id === tabId);
+        if (latest?.file.path !== expectedFile.path) return;
+        if (latest.file.dirty) {
+          markExternalChange(tabId, expectedFile.path);
+          return;
+        }
+        if (latest.file !== expectedFile || queuedReloadTabsRef.current.has(tabId)) return;
         // ISS-218：磁盘读回空文档而编辑器当前非空——iCloud「优化 Mac 存储」等
         // 云同步卷占位态 / 同步中间态的典型症状，不静默覆盖（否则编辑器空白 →
         // session 固化空草稿 → autosave 把空内容写回磁盘）。复用 dirty 安全门的
         // 「外部修改」提示：内容原地保留，用户可显式「放弃本地并重载」。
-        if (isSuspiciousEmptyReload(opened, current.file)) {
-          if (!externalChangeBlockedRef.current) {
-            externalChangeBlockedRef.current = true;
-            setExternalChangeBlocked(true);
-          }
+        if (isSuspiciousEmptyReload(opened, expectedFile)) {
+          markExternalChange(tabId, expectedFile.path);
           return;
         }
         // 快照匹配后走 reducer：dirty=false（磁盘内容与文件一致），lastSavedContent
         // 同步更新。后续 [source] effect → setValue 包在 ISS-189 抑制窗口内。
-        replaceFileIfUnchanged(targetTabId, current.file, opened);
+        replaceFileIfUnchanged(tabId, expectedFile, opened);
       } catch (error) {
         console.warn('[Folia] 自动重新加载失败:', error);
       } finally {
-        pendingReloadRef.current = false;
+        pendingReloadTabsRef.current.delete(tabId);
+        if (queuedReloadTabsRef.current.delete(tabId)) {
+          const latest = sessionTabsRef.current.find((tab) => tab.id === tabId);
+          if (latest?.file.path === expectedFile.path && !latest.file.dirty) {
+            void reloadTab(tabId, latest.file);
+          }
+        }
       }
     };
 
@@ -1210,76 +1254,95 @@ export function AppLayout() {
       // create/remove 不自动 reload（用户需手动）；evicted（ISS-218：iCloud 卸载
       // 本地副本）不是内容修改，重读只会把文件立刻拉回本地，同样忽略。
       if (event.kind !== 'modify') return;
-      // 通过 ref 读取最新 active tab；闭包值在 settings 改变后会 stale。
-      const active = session.tabs.find((t) => t.id === session.activeTabId);
-      if (!active || !active.file.path || active.file.path !== event.path) return;
+      // 监听所有已打开标签：后台标签被外部修改时也按原 tabId 补读，
+      // 避免“切回旧标签仍显示旧内容”。
+      const target = sessionTabsRef.current.find((tab) => tab.file.path === event.path);
+      if (!target) return;
 
-      if (active.file.dirty) {
+      if (target.file.dirty) {
         // 安全门：dirty 时仅设置提示，不静默覆盖。
-        if (!externalChangeBlockedRef.current) {
-          externalChangeBlockedRef.current = true;
-          setExternalChangeBlocked(true);
-        }
+        markExternalChange(target.id, event.path);
         return;
       }
 
-      clearDebounce();
-      debounceRef.current = window.setTimeout(() => {
-        debounceRef.current = null;
-        void performReload();
+      clearDebounce(target.file.path);
+      const timer = window.setTimeout(() => {
+        debounceTimersRef.current.delete(target.file.path);
+        const latest = sessionTabsRef.current.find((tab) => tab.id === target.id);
+        if (latest?.file.path !== event.path) return;
+        if (latest.file.dirty) {
+          markExternalChange(latest.id, event.path);
+          return;
+        }
+        void reloadTab(latest.id, latest.file);
       }, 150);
+      debounceTimersRef.current.set(target.file.path, timer);
     });
 
     return () => {
       off();
       clearDebounce();
-      pendingReloadRef.current = false;
     };
   }, [
     isTauriRuntime,
     settings.autoReloadExternalChanges,
     settings.defaultEncoding,
-    session.tabs,
-    session.activeTabId,
     replaceFileIfUnchanged,
   ]);
 
-  // ISS-188：切换 tab 时清掉 externalChangeBlocked 提示（提示与具体 tab 绑定）。
-  // 这是 React 认可的「reset derived state on prop/state change」模式：提示属于
-  // 上一个 tab，activeTabId 变化即过期，必须在挂载新 tab 前清空 ref+state。
+  // ISS-188 / #227：切换 tab 时清理上一个 tab 的提示；若后台 dirty 标签在
+  // 未激活期间收到外部修改，切回时显示「放弃本地并重载」提示。
   useEffect(() => {
-    externalChangeBlockedRef.current = false;
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setExternalChangeBlocked(false);
+    const pendingExternalChange = pendingExternalChangesRef.current.has(activeTabId);
+    externalChangeBlockedRef.current = pendingExternalChange;
+    setExternalChangeBlocked(pendingExternalChange);
   }, [activeTabId]);
 
-  // ISS-188：tab 路径变化时挂载/卸载文件 watcher。每次 activeTab.path 改变
-  // 先 unwatch 旧路径（防泄漏），再 watch 新路径。activeTab 为 null 时 unwatch
-  // 当前 path。watchFile / unwatchFile 内部对非 Tauri 运行时做 no-op，单测与
-  // 浏览器预览不需要特殊处理。
-  const watchedPathRef = useRef<string | null>(null);
+  // #227：监听所有已打开标签，而不是只监听当前标签。后台标签被外部修改时
+  // 立即按原 tabId 补读；关闭标签时释放对应 watcher。
+  const watchedPathsRef = useRef(new Set<string>());
   useEffect(() => {
     if (!isTauriRuntime) return;
-    const newPath = activeTab?.file.path ?? null;
-    if (newPath === watchedPathRef.current) return;
-    const previous = watchedPathRef.current;
-    if (previous) {
-      void unwatchFile(previous);
+
+    const paths = new Set(
+      session.tabs
+        .map((tab) => tab.file.path)
+        .filter((path): path is string => Boolean(path)),
+    );
+    for (const path of Array.from(watchedPathsRef.current)) {
+      if (!paths.has(path)) {
+        void unwatchFile(path);
+        watchedPathsRef.current.delete(path);
+      }
     }
-    watchedPathRef.current = newPath;
-    if (newPath) {
-      void watchFile(newPath).catch((error) => {
+
+    for (const path of paths) {
+      if (watchedPathsRef.current.has(path)) continue;
+      watchedPathsRef.current.add(path);
+      void watchFile(path).catch((error) => {
+        watchedPathsRef.current.delete(path);
         console.warn('[Folia] watch_path 失败:', error);
       });
     }
-    return () => {
-      // 仅在 effect 真正清理时 unwatch；避免快速切换 tab 时误 unwatch 新挂载的。
-      if (newPath && watchedPathRef.current === newPath) {
-        void unwatchFile(newPath);
-        watchedPathRef.current = null;
+
+    for (const tabId of Array.from(pendingExternalChangesRef.current)) {
+      if (!session.tabs.some((tab) => tab.id === tabId)) {
+        pendingExternalChangesRef.current.delete(tabId);
       }
-    };
-  }, [activeTab?.file.path, isTauriRuntime]);
+    }
+    for (const [tabId, path] of externalSaveConflictsRef.current) {
+      if (!session.tabs.some((tab) => tab.id === tabId && tab.file.path === path)) {
+        externalSaveConflictsRef.current.delete(tabId);
+      }
+    }
+  }, [isTauriRuntime, session.tabs]);
+
+  useEffect(() => () => {
+    for (const path of watchedPathsRef.current) {
+      void unwatchFile(path);
+    }
+    watchedPathsRef.current.clear();
+  }, []);
 
   const handleExternalChangeReload = useCallback(async () => {
     // 用户主动「放弃本地并重载」—— read 盘内容覆盖当前 tab 的 content，
@@ -1302,20 +1365,48 @@ export function AppLayout() {
 
   useEffect(() => {
     if (!manualReloadResult) return;
-    if (activeTabId === manualReloadResult.tabId && activeTab?.file === manualReloadResult.file) {
-      externalChangeBlockedRef.current = false;
-      // 仅确认已经提交的 reducer 回填，沿既有提示状态同步模式。
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setExternalChangeBlocked(false);
+    if (session.tabs.some((tab) => tab.id === manualReloadResult.tabId && tab.file === manualReloadResult.file)) {
+      externalSaveConflictsRef.current.delete(manualReloadResult.tabId);
+      pendingExternalChangesRef.current.delete(manualReloadResult.tabId);
+      if (activeTabId === manualReloadResult.tabId) {
+        externalChangeBlockedRef.current = false;
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setExternalChangeBlocked(false);
+      }
     }
     // 本次确认结束后释放结果，不保留已被拒绝的文档快照。
     setManualReloadResult(null);
-  }, [manualReloadResult, activeTabId, activeTab?.file]);
+  }, [manualReloadResult, activeTabId, session.tabs]);
 
   const handleExternalChangeDismiss = useCallback(() => {
     externalChangeBlockedRef.current = false;
+    pendingExternalChangesRef.current.delete(activeTabId);
     setExternalChangeBlocked(false);
-  }, []);
+  }, [activeTabId]);
+
+  const handleReloadTab = useCallback(async (tabId: string) => {
+    const tab = session.tabs.find((item) => item.id === tabId);
+    // 手动入口只对干净且路径有效的文件显示，避免静默丢弃未保存修改。
+    if (!tab?.file.path || tab.file.dirty || tab.pathInvalid) return;
+    try {
+      const { openPath } = await import('../services/fileService');
+      const opened = await openPath(tab.file.path, settings.defaultEncoding);
+      if (isSuspiciousEmptyReload(opened, tab.file)) {
+        externalSaveConflictsRef.current.set(tabId, tab.file.path);
+        pendingExternalChangesRef.current.add(tabId);
+        if (activeTabIdRef.current === tabId) {
+          externalChangeBlockedRef.current = true;
+          setExternalChangeBlocked(true);
+        }
+        return;
+      }
+      replaceFileIfUnchanged(tabId, tab.file, opened);
+      setManualReloadResult({ tabId, file: opened });
+    } catch (error) {
+      console.warn('[Folia] 手动重新加载失败:', error);
+      void notifyIoError('open', error);
+    }
+  }, [session.tabs, settings.defaultEncoding, replaceFileIfUnchanged, notifyIoError]);
 
   // 大文件降级 tab（draftPersisted=false 且 content 被清空）：激活时从磁盘重读内容，
   // 修复降级重启后空白编辑器。失败（文件被删/移）标记 pathInvalid 并提示另存为（ISS-42）。
@@ -1354,7 +1445,11 @@ export function AppLayout() {
   useEffect(() => {
     if (reloading || activePathInvalid) return;
     if (!settings.autoSave || !file.path || !file.dirty || file.fileType === 'docx') return;
+    const hasExternalConflict = () => externalSaveConflictsRef.current.get(activeTabId) === file.path;
+    if (hasExternalConflict()) return;
+    let cancelled = false;
     const timeout = window.setTimeout(() => {
+      if (hasExternalConflict()) return;
       // ISS-210：autosave 与 handleSave 对齐——先落盘 pending 图片并替换
       // content 里的 blob: 引用，否则自动保存会把死链 blob: URL 写进磁盘
       // 文件（重启后图片永久丢失），直到用户手动保存才修复。
@@ -1369,11 +1464,19 @@ export function AppLayout() {
           })
         : Promise.resolve(file);
       void persistStep
-        .then((fileToSave) => import('../services/fileService').then(({ saveFile }) => saveFile(fileToSave)))
-        .then((updated) => replaceFileIfUnchanged(activeTabId, file, updated))
+        .then(async (fileToSave) => {
+          const { saveFile } = await import('../services/fileService');
+          const current = sessionTabsRef.current.find((tab) => tab.id === activeTabId);
+          if (cancelled || hasExternalConflict() || current?.file !== file) return;
+          const updated = await saveFile(fileToSave);
+          replaceFileIfUnchanged(activeTabId, file, updated);
+        })
         .catch((e) => console.error('Auto-save failed:', e));
     }, 800);
-    return () => window.clearTimeout(timeout);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
   }, [file, activeTabId, settings.autoSave, replaceFileIfUnchanged, reloading, activePathInvalid, imageAssetStore]);
 
   useEffect(() => {
@@ -1743,10 +1846,12 @@ export function AppLayout() {
           onCloseAll={() => session.closeAll()}
           isPlaceholder={contextMenuTab?.isPlaceholder ?? false}
           canRevealFile={!!contextMenuTab?.file.path && !contextMenuTab?.pathInvalid && isTauriRuntime}
+          canReload={!!contextMenuTab?.file.path && !contextMenuTab?.file.dirty && !contextMenuTab?.pathInvalid && isTauriRuntime}
           onRevealInFileManager={() => {
             const path = contextMenuTab?.file.path;
             if (path) void revealPathInFileExplorer(path);
           }}
+          onReload={() => { void handleReloadTab(contextMenu.tabId); }}
         />
       )}
       {settingsVisible && (

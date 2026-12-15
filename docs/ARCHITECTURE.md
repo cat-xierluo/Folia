@@ -227,7 +227,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 ## 文件监听层（ISS-162）
 
-- **职责**：检测用户打开的文件 / 目录在外部被修改 / 删除，向前端 emit 事件，提示用户「文件已外部修改」并复用 ISS-043 `pathInvalid` 概念决定是否走「重新加载 / 另存为」流程。
+- **职责**：检测所有已打开标签对应的文件 / 目录在外部被修改 / 删除，向前端 emit 事件，提示用户「文件已外部修改」并复用 ISS-043 `pathInvalid` 概念决定是否走「重新加载 / 另存为」流程。
 - **后端（`src-tauri/src/lib.rs`）**：
   - 新增 `watch_path(path)` / `unwatch_path(path)` Tauri command。监听句柄存 `AppState`（`tauri::State<Mutex<HashMap<PathBuf, WatchEntry>>>`），句柄常驻直到 `unwatch_path` 或 app 关闭。
   - **安全防御**（借鉴 horseMD `src/main/index.js` 系统级 chokidar 配置）：`validate_watch_path` 拒绝相对路径、命中系统根黑名单（`/` `/dev` `/etc` `/system` `/system/volumes` `C:\Windows` `C:\$Recycle.Bin`，大小写不敏感、跨平台分隔符统一）、不存在路径。`is_absolute_path` 在 macOS / Linux 上额外接受 Windows 盘符 `C:\…` 形式，便于跨平台单测。
@@ -236,6 +236,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 - **前端（`src/services/fileWatchService.ts`）**：
   - 暴露 `watchFile(path)` / `unwatchFile(path)` / `onWatchChanged(listener)` / `onWatchError(listener)`；事件 listener 懒加载 + 幂等；监听器抛错不打断后续分发。
   - 非 Tauri 运行时（浏览器 / 测试）下 `watchFile` / `unwatchFile` 直接 no-op，方便单测与浏览器模式降级。
+  - `AppLayout` 为所有已打开标签注册监听。收到修改事件后按原标签和文件快照回填。检测到外部修改且有未保存编辑时按标签记录冲突，暂停其自动保存，包括已进入准备阶段、尚未发起的文档写入。忽略仅收起提示。显式重载成功、手动保存成功或离开原路径后解除自动保存限制。
 - **依赖**：`notify = "6"`（实际解析到 6.1.1）。当前 v6 的 `Config` 不暴露 `follow_symlinks` 字段（v7 才加入），软链环卡死由各平台后端默认安全处理（macOS FSEvents / Linux inotify 自身不跟随）；黑名单 + 平台默认行为 + 跨平台单测共同构成防御链。
 
 ## 多窗口架构（ISS-164 / DEC-102）
