@@ -327,6 +327,141 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
     expect(fileServiceMock.openPath).toHaveBeenCalledWith('/Users/demo/a.md', expect.any(String));
   });
 
+  it('#227: 后台标签收到 modify → 按原 tabId 读盘，不影响当前标签', async () => {
+    const mkTab = (id: string, path: string): Tab => ({
+      id,
+      editorMode: 'wysiwyg',
+      rightPanelMode: 'none',
+      draftPersisted: true,
+      isPlaceholder: false,
+      file: {
+        path,
+        name: path.split('/').pop() ?? 'demo.md',
+        content: `${id} 初始`,
+        dirty: false,
+        lastSavedContent: `${id} 初始`,
+        fileType: 'markdown',
+      },
+    });
+    sessionState.tabs = [mkTab('tab-1', '/Users/demo/a.md'), mkTab('tab-2', '/Users/demo/b.md')];
+    sessionState.activeTabId = 'tab-1';
+    sessionState.updateCount = 0;
+
+    await act(async () => {
+      root.render(<AppLayout />);
+      await flushPromises();
+    });
+    await act(async () => {
+      await flushPromises();
+    });
+
+    expect(fileWatchMock.watchFile).toHaveBeenCalledWith('/Users/demo/a.md');
+    expect(fileWatchMock.watchFile).toHaveBeenCalledWith('/Users/demo/b.md');
+
+    const handler = getWatchChangedHandler();
+    await act(async () => {
+      handler({ payload: { path: '/Users/demo/b.md', kind: 'modify' } });
+      vi.advanceTimersByTime(160);
+      await flushPromises();
+    });
+
+    expect(fileServiceMock.openPath).toHaveBeenCalledWith('/Users/demo/b.md', expect.any(String));
+    expect(sessionState.tabs.find((tab) => tab.id === 'tab-2')?.file.content).toBe('新磁盘内容');
+    expect(sessionState.tabs.find((tab) => tab.id === 'tab-1')?.file.content).toBe('tab-1 初始');
+  });
+
+  it('#227: 后台 dirty 标签收到 modify → 切回时显示外部修改提示', async () => {
+    const mkTab = (id: string, path: string, dirty: boolean): Tab => ({
+      id,
+      editorMode: 'wysiwyg',
+      rightPanelMode: 'none',
+      draftPersisted: true,
+      isPlaceholder: false,
+      file: {
+        path,
+        name: path.split('/').pop() ?? 'demo.md',
+        content: `${id} 初始`,
+        dirty,
+        lastSavedContent: `${id} 初始`,
+        fileType: 'markdown',
+      },
+    });
+    sessionState.tabs = [mkTab('tab-1', '/Users/demo/a.md', false), mkTab('tab-2', '/Users/demo/b.md', true)];
+    sessionState.activeTabId = 'tab-1';
+
+    await act(async () => {
+      root.render(<AppLayout />);
+      await flushPromises();
+    });
+    await act(async () => {
+      await flushPromises();
+    });
+
+    const handler = getWatchChangedHandler();
+    await act(async () => {
+      handler({ payload: { path: '/Users/demo/b.md', kind: 'modify' } });
+      await flushPromises();
+    });
+    expect(host.textContent).not.toContain('文件已在外部修改');
+
+    sessionState.activeTabId = 'tab-2';
+    await act(async () => {
+      root.render(<AppLayout />);
+      await flushPromises();
+    });
+
+    expect(host.textContent).toContain('文件已在外部修改');
+    expect(fileServiceMock.openPath).not.toHaveBeenCalledWith('/Users/demo/b.md', expect.any(String));
+  });
+
+  it('#227: 读盘期间再次收到修改 → 完成后补读最新内容', async () => {
+    activateTab('/Users/demo/rapid.md', false);
+
+    await act(async () => {
+      root.render(<AppLayout />);
+      await flushPromises();
+    });
+    await act(async () => {
+      await flushPromises();
+    });
+
+    let resolveFirst: (file: OpenedFile) => void = () => {};
+    fileServiceMock.openPath.mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }));
+
+    const handler = getWatchChangedHandler();
+    await act(async () => {
+      handler({ payload: { path: '/Users/demo/rapid.md', kind: 'modify' } });
+      vi.advanceTimersByTime(160);
+      await flushPromises();
+    });
+    expect(fileServiceMock.openPath).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      handler({ payload: { path: '/Users/demo/rapid.md', kind: 'modify' } });
+      vi.advanceTimersByTime(160);
+      await flushPromises();
+    });
+    expect(fileServiceMock.openPath).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst({
+        path: '/Users/demo/rapid.md',
+        name: 'rapid.md',
+        content: '第一次磁盘内容',
+        dirty: false,
+        lastSavedContent: '第一次磁盘内容',
+        fileType: 'markdown',
+      });
+      await flushPromises();
+    });
+    await act(async () => {
+      await flushPromises();
+    });
+
+    expect(fileServiceMock.openPath).toHaveBeenCalledTimes(2);
+    expect(sessionState.tabs.find((tab) => tab.id === 'tab-1')?.file.content).toBe('新磁盘内容');
+  });
+
   it('dirty tab 收到 watch:changed.modify → 不调用 openPath，改为显示「外部修改」提示', async () => {
     activateTab('/Users/demo/dirty.md', true);
 

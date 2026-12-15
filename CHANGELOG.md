@@ -6,6 +6,7 @@ All notable changes of this project will be documented in this file.
 
 ### Fixed
 
+- **外部修改自动刷新**：后台标签页也监听磁盘变化，切回时不再显示旧内容；标签右键菜单新增“重新载入”，仅对未保存修改为空且路径有效的文件显示。
 - **Markdown 阅读宽度**　修复窗口拉宽后正文反而变窄、打开 Word 或 HTML 预览后正文突然变宽的问题。正文随可用空间扩展至 960px 后保持居中，固定大纲时自动收紧两侧留白。
 
 ### Added

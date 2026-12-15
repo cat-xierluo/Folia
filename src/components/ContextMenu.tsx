@@ -16,6 +16,10 @@ export interface ContextMenuProps {
   canRevealFile?: boolean;
   /** 点击「在文件管理器中显示」的回调（由调用方接入 fileLocationService）。 */
   onRevealInFileManager?: () => void;
+  /** 当前 tab 可从磁盘重新载入（有本地路径、未保存修改且路径有效）。 */
+  canReload?: boolean;
+  /** 点击「重新载入」的回调。调用方负责读盘并按原 tabId 回填。 */
+  onReload?: () => void;
   onClose: () => void;
   onCloseTab: () => void;
   onCloseOthers: () => void;
@@ -24,7 +28,7 @@ export interface ContextMenuProps {
 }
 
 /** 标签右键菜单。点击外部 / Esc 关闭；点选项执行后关闭；溢出视口自动翻转；支持 ↑↓/Home/End 键盘导航。文案接入 i18n。 */
-export function ContextMenu({ x, y, isPlaceholder = false, canRevealFile = false, onRevealInFileManager, onClose, onCloseTab, onCloseOthers, onCloseToRight, onCloseAll }: ContextMenuProps) {
+export function ContextMenu({ x, y, isPlaceholder = false, canRevealFile = false, onRevealInFileManager, canReload = false, onReload, onClose, onCloseTab, onCloseOthers, onCloseToRight, onCloseAll }: ContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const settings = useSettings();
   const t = (key: Parameters<typeof translate>[1]) => translate(settings.locale, key);
@@ -82,9 +86,14 @@ export function ContextMenu({ x, y, isPlaceholder = false, canRevealFile = false
 
   return (
     <div ref={ref} className="tab-context-menu" style={{ left: pos.left, top: pos.top }} role="menu">
-      {canRevealFile && (
+      {(canRevealFile || canReload) && (
         <>
-          <button type="button" role="menuitem" onClick={() => run(onRevealInFileManager ?? (() => {}))}>{t('tabMenuRevealInFileManager')}</button>
+          {canRevealFile && (
+            <button type="button" role="menuitem" onClick={() => run(onRevealInFileManager ?? (() => {}))}>{t('tabMenuRevealInFileManager')}</button>
+          )}
+          {canReload && (
+            <button type="button" role="menuitem" onClick={() => run(onReload ?? (() => {}))}>{t('tabMenuReload')}</button>
+          )}
           <hr className="tab-context-menu-separator" />
         </>
       )}
