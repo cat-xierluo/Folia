@@ -45,10 +45,11 @@
 - [x] 独立审查恢复差异。
 - [x] 创建发布 PR #229，三项 CI 全绿；最终合并以服务端回执为准。
 - [x] 用户已明确授权发布 v0.8.8；待合并 PR #229 并在最终合并提交上打 tag。
-- [ ] 三平台资产、标准验签和 Draft 验收后公开；实际安装升级单独记录。
+- [x] 三平台资产、标准验签和 Draft 验收后公开；实际安装升级单独记录。
 - **本地验收：** 六处版本均为 `0.8.8`；`npm run build`（含 typecheck）与严格 lint 通过，Vitest 85 文件 / 1016 项、`cargo test --locked` 90 项通过。生产 preview 的反馈 5 项与关于页 1 项共 6/6 通过，导出与预填版本为 `0.8.8`。最新发布脚本 YAML/bash 检查及 7 项本地正反例通过；构建与上传步骤均显式 `shell: bash`，直接消除 v0.8.7 的 PowerShell 失败路径。既有三个分包提示与 Rust 一项未使用常量警告保留。v0.8.8 发布说明草稿为 `/tmp/folia-v0.8.8-release-notes.md`，未虚构下载资产。
 - **独立审查：** 只读复审 APPROVE，未发现 P1/P2；确认显式 Bash 消除 pwsh 执行 Bash 语法失败，失败路径仍 fail-closed，六处版本一致、锁文件无依赖扩散、文档未夸大。保留 P3 后续加固：工作流自动版本守卫目前只比对 `package.json`，其他清单仍依赖发布时人工核对。
-- **边界：** v0.8.7 tag 已公开且不可移动，但没有公开 Release；v0.8.8 将包含同一批反馈改进和版本修复，以及后续阅读宽度、外部刷新和动态 SVG 改动。Actions 额度仍为 UNKNOWN；Windows 实机、新安装包和应用内升级未验证。
+- **发布回执（2026-12-15）：** 已公开 [Folia v0.8.8](https://github.com/cat-xierluo/Folia/releases/tag/v0.8.8)。定版 PR #229 经三项 CI 全绿后 squash 合入 `main`，合并提交 `ff4fb70a735a33b1192f07c34a39bc66c8bb75c8`；annotated tag `v0.8.8`（tag 对象 `b1661947b5702f9ae02e7f53f26b9cc47153cbb0`）指向该提交。Release workflow run `49553786498` 的 macOS Apple Silicon、macOS Intel、Windows x64 与 publish 全部成功；9 项资产齐全，无 MSI。三平台原包通过标准 minisign 验签，篡改 1 字节反例均失败；manifest 三平台签名与 `.sig` 一致，URL 指向本版资产；两个 DMG、Windows 安装包和 updater `.app` 均为 `0.8.8`。公开后未认证 `releases/latest` 指向 v0.8.8，公共 `latest.json` 与 Release 资产一致，9 项公共资产 URL 均为 200；x64 updater 包（`Folia_x64.app.tar.gz`）的一次匿名完整下载遇 CDN 超时，仅取得 4,448,256 / 11,511,499 字节前缀，其摘要与 GitHub 记录不一致；该包完整副本来自 Draft 阶段下载，摘要与 GitHub 记录一致，其 `.sig` 摘要亦与 GitHub 记录一致。
+- **边界：** v0.8.7 tag 已公开且不可移动，但没有公开 Release；v0.8.8 已包含同一批反馈改进和版本修复，以及后续阅读宽度、外部刷新和动态 SVG 改动。真实旧版本应用内下载 / 安装 / 重启全链路、Windows WebView2 中文输入法、macOS 原生输入法仍未验证；Actions 额度仍为 UNKNOWN。
 
 ### v0.8.7 发布候选与验收（2026-10-29）
 
