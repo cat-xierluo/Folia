@@ -202,7 +202,7 @@
 - **处理** 改为监听所有已打开标签。读盘后按原标签和文件快照回填，涵盖读盘期间切换标签及连续外部写入。检测到外部修改且有未保存编辑时，保留草稿并暂停该文件的自动保存。路径有效且没有未保存修改时可从标签右键菜单重新载入，关闭自动刷新也可使用该入口。
 - **验证** macOS 预览版已实测当前标签外部追加、后台标签被改写后切回，均显示新内容。Chromium 回归覆盖阅读宽度、三栏和右键菜单键盘导航。自动保存冲突用受控磁盘事件与延迟保存准备验证，不能覆盖监听尚未发现的变更或已经发出的写入。未替换已安装应用，未发布安装包。
 - **检查** 最终源码全量 Vitest 85 文件 1016 项通过，包含关闭自动刷新时仍可从标签菜单读盘并更新内容。Chromium 专项 3 项通过。原生右键点击曾因窗口元素无坐标未完成，菜单的读盘结果由 AppLayout 集成测试确认。
-- **PR 与 CI** [PR #228](https://github.com/cat-xierluo/Folia/pull/228) 为 Draft，head `f752e93ca578872eb2235e79ef29c8f15e1ce483`。GitHub Actions 的 typecheck / lint / test、cargo test、playwright e2e 三项均通过。尚未转 Ready、合并或发布。
+- **PR 与 CI** [PR #228](https://github.com/cat-xierluo/Folia/pull/228) 为 Draft。代码候选 `f752e93ca578872eb2235e79ef29c8f15e1ce483` 的 GitHub Actions typecheck / lint / test、cargo test、playwright e2e 三项均通过；后续仅追加任务卡回执，最终 PR head 以服务端为准。尚未转 Ready、合并或发布。
 
 #### ✅ ISS-229 设置页诊断日志行按钮竖排堆叠、窄列折行——未对齐 ISS-192 设置行布局（Issue #179 后续，maintainer 自查 2026-10-19；PR #189 已合并 e20ee057；已随 v0.8.3 发布（2026-10-20））
 
