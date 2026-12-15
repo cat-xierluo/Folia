@@ -4,6 +4,10 @@ All notable changes of this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Markdown 阅读宽度**　修复窗口拉宽后正文反而变窄、打开 Word 或 HTML 预览后正文突然变宽的问题。正文随可用空间扩展至 960px 后保持居中，固定大纲时自动收紧两侧留白。
+
 ### Added
 
 - **动态 SVG 预览与 HTML 导出**：编辑器及公众号 HTML 链路保留透明度、位移和路径动画，修复图示只显示背景和标题的问题；复制与 HTML 导出保留 `calcMode`、`keyPoints` 等时序属性。仅允许绘图目标和本地绘图引用，拒绝危险动画目标或外部资源值。Word/DOCX 不增加专门适配；公众号平台粘贴后的处理仍需平台实测。
