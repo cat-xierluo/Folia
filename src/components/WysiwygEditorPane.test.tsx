@@ -1133,13 +1133,6 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       const biNode = ir!.querySelector('p') as HTMLElement;
       biNode.classList.add('vditor-ir__node--expand');
 
-      ir!.focus();
-      ir!.dispatchEvent(new Event('beforeinput', { bubbles: true }));
-
-      await act(async () => {
-        call.options.input?.('**粗体**');
-      });
-
       // 选区落在粗体文字上（光标在行内格式内部）
       const boldText = biNode.childNodes[1] as Node;
       const insideRange = document.createRange();
@@ -1149,7 +1142,14 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       selection.removeAllRanges();
       selection.addRange(insideRange);
 
-      // 超过 220ms 折叠窗口：选区仍在节点内，marker 继续展开
+      // 选区仍在节点内：selectionchange 不折叠
+      document.dispatchEvent(new Event('selectionchange'));
+      await act(async () => {
+        await flushFrames();
+      });
+      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
+      // 超过原 220ms 折叠窗口也不该自动收起（不再按输入停顿计时）
       await act(async () => {
         await new Promise((resolve) => window.setTimeout(resolve, 280));
       });
