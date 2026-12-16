@@ -1155,6 +1155,31 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       });
       expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
 
+      // keydown 路径的 220ms 定时器：选区仍在节点内，到点也不折叠
+      await act(async () => {
+        call.options.keydown?.();
+      });
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 280));
+      });
+      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
+      // 选区整体跨过该节点（起点在节点前、终点在节点后）：同样保持展开
+      const before = document.createTextNode('前');
+      const after = document.createTextNode('后');
+      ir!.insertBefore(before, biNode);
+      ir!.append(after);
+      const spanRange = document.createRange();
+      spanRange.setStart(before, 0);
+      spanRange.setEnd(after, 0);
+      selection.removeAllRanges();
+      selection.addRange(spanRange);
+      document.dispatchEvent(new Event('selectionchange'));
+      await act(async () => {
+        await flushFrames();
+      });
+      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
       // 选区移到节点外：selectionchange 立即折叠
       const other = document.createElement('p');
       other.textContent = '其他段落';
