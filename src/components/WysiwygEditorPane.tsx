@@ -168,11 +168,47 @@ const INLINE_MARKER_SELECTOR = [
   '[data-type="code"]',
 ].map((selector) => `${selector}.vditor-ir__node--expand`).join(', ');
 
-function collapseInlineMarkers(editor: import('vditor').default | null): void {
+/**
+ * 行内 marker 的折叠规则（对齐 Obsidian 的 live preview）：
+ * 光标或选区仍在某个行内格式节点内时，该节点的 marker 保持展开，用户可以直接
+ * 编辑 `**`、`*`、`~~`、`` ` `` 等标记；选区离开该节点后才折叠。
+ *
+ * 只按「选区是否与节点相交」判断，不按输入停顿计时。这样：
+ * - 输入 `**foo**` 后光标仍在粗体里 → `**` 一直可见，可直接改标记；
+ * - 点进已有粗体 → 标记展开，点别处或移走光标 → 折叠；
+ * - 选区跨多个行内节点 → 被选中的节点都展开。
+ *
+ * 标题节点不在这里处理：`#` marker 位于行首，展开会让整行右移导致光标漂移
+ * （ISS-76 / #211），仍由 setupHeadingExpandGuard 在下一帧立即折叠。
+ */
+function collapseMarkersOutsideSelection(editor: import('vditor').default | null): void {
   if (!editor) return;
-  getIrElement(editor)?.querySelectorAll(INLINE_MARKER_SELECTOR).forEach((node) => {
-    node.classList.remove('vditor-ir__node--expand');
+  const ir = getIrElement(editor);
+  if (!ir) return;
+  const selection = window.getSelection();
+  const range = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+  ir.querySelectorAll('.vditor-ir__node--expand').forEach((node) => {
+    if (!(node instanceof Element)) return;
+    // 标题 marker 由 #211 守卫立即折叠，不参与「光标在内保持展开」。
+    if (/^H[1-6]$/.test(node.tagName)) return;
+    const intersects = range ? rangeIntersectsNode(range, node) : false;
+    if (!intersects) node.classList.remove('vditor-ir__node--expand');
   });
+}
+
+/** 选区是否与节点相交：光标在节点内、选区跨过节点都算；无选区时不算。 */
+function rangeIntersectsNode(range: Range, node: Node): boolean {
+  if (node.contains(range.startContainer) || node.contains(range.endContainer)) return true;
+  // 选区整体跨过该节点（起点在节点前、终点在节点后）
+  try {
+    const nodeRange = document.createRange();
+    nodeRange.selectNodeContents(node);
+    const startsBeforeNode = range.compareBoundaryPoints(Range.START_TO_START, nodeRange) < 0;
+    const endsAfterNode = range.compareBoundaryPoints(Range.END_TO_END, nodeRange) > 0;
+    return startsBeforeNode && endsAfterNode;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1317,12 +1353,13 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
           // ISS-151: 每次 input 后安排折叠定时器。
           // 粘贴（insertText）不触发 keydown，所以需要在 input 中也安排折叠，
           // 避免粘贴 `**foo**` 后 marker 一直保持展开。
+          // 现规则：折叠只看选区是否离开节点，光标仍在行内格式里时保持展开。
           if (collapseTimerRef.current !== null) {
             window.clearTimeout(collapseTimerRef.current);
           }
           collapseTimerRef.current = window.setTimeout(() => {
             collapseTimerRef.current = null;
-            collapseExpandedMarkers(editorRef.current);
+            collapseMarkersOutsideSelection(editorRef.current);
           }, IR_MARKER_COLLAPSE_DELAY_MS);
           // ISS-76：标题节点的 `# ` marker 在文本之前；220ms 后再折叠会
           // 让用户看到 marker 从 0 宽渐变到可见宽的中间态，文本向右偏移
@@ -1434,13 +1471,14 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
         },
         keydown() {
           userInteractedRef.current = true;
-          // 每次按键重置折叠定时器，避免编辑过程中误折叠正在编辑的 IR 节点
+          // 每次按键重置折叠定时器；到点后只折叠选区已离开的行内节点，
+          // 光标仍在节点内时保持 marker 可见，便于直接编辑标记。
           if (collapseTimerRef.current !== null) {
             window.clearTimeout(collapseTimerRef.current);
           }
           collapseTimerRef.current = window.setTimeout(() => {
             collapseTimerRef.current = null;
-            collapseExpandedMarkers(editorRef.current);
+            collapseMarkersOutsideSelection(editorRef.current);
           }, IR_MARKER_COLLAPSE_DELAY_MS);
           // ISS-76：方向键也会让 Vditor 给光标所在标题节点加 --expand，
           // 走和 input 同样的「marker 从 0 宽渐变可见宽 → 光标视觉漂移
@@ -1470,11 +1508,19 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
           }
           collapseTimerRef.current = window.setTimeout(() => {
             collapseTimerRef.current = null;
-            collapseInlineMarkers(editorRef.current);
+            collapseMarkersOutsideSelection(editorRef.current);
           }, IR_MARKER_COLLAPSE_DELAY_MS);
         });
         const disconnectInput = installHeadingInputBoundary(irEl);
+        // 选区变化时立即按「选区是否仍在节点内」折叠：点击进入粗体保持展开，
+        // 点走、方向键移出、选区跨段落时立刻收起，不等输入停顿定时器。
+        const handleSelectionChange = () => {
+          if (cancelled) return;
+          collapseMarkersOutsideSelection(editorRef.current);
+        };
+        document.addEventListener('selectionchange', handleSelectionChange);
         disconnectHeadingGuardRef.current = () => {
+          document.removeEventListener('selectionchange', handleSelectionChange);
           disconnectInput();
           disconnectExpand();
         };
