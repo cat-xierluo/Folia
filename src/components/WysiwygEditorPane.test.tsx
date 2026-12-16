@@ -1188,7 +1188,8 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       });
       expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
 
-      // 选区整体跨过该节点（起点在节点前、终点在节点后）：同样保持展开
+      // 选区整体跨过该节点（起点在节点前、终点在节点后）：判定相交，不主动收起
+      // （真实应用里 Vditor 只重展开选区所在节点，这里锁的是 rangeIntersectsNode 的语义）
       const before = document.createTextNode('前');
       const after = document.createTextNode('后');
       ir!.insertBefore(before, liveNode);
