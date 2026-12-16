@@ -31,6 +31,7 @@ function renderWithProvider(node: React.ReactElement): React.ReactElement {
 type VditorInstanceOptions = Record<string, unknown> & {
   after?: () => void;
   input?: (value: string) => void;
+  keydown?: () => void;
 };
 
 type VditorConstructorCall = {
@@ -1116,6 +1117,9 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       await act(async () => {
         call.options.after?.();
         await flushMicrotasks();
+        // 让外部值应用的 RAF 收尾（applyingExternalValue 复位），
+        // 否则下面的 input() 会被守卫提前 return，定时器路径测不到。
+        await flushFrames();
       });
 
       const ir = call.host.querySelector<HTMLElement>('.vditor-ir pre');
@@ -1133,12 +1137,32 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       const biNode = ir!.querySelector('p') as HTMLElement;
       biNode.classList.add('vditor-ir__node--expand');
 
+      ir!.focus();
+      ir!.dispatchEvent(new Event('beforeinput', { bubbles: true }));
+
+      // input 路径的 220ms 定时器：input 内部清洗可能重建 DOM，落定后再把选区放回节点内
+      await act(async () => {
+        call.options.input?.('**粗体**');
+      });
+      const liveNode = ir!.querySelector('p.vditor-ir__node') as HTMLElement;
+      liveNode.classList.add('vditor-ir__node--expand');
+      const liveText = liveNode.childNodes[1] as Node;
+      const inputRange = document.createRange();
+      inputRange.setStart(liveText, 0);
+      inputRange.collapse(true);
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(inputRange);
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 280));
+      });
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
       // 选区落在粗体文字上（光标在行内格式内部）
-      const boldText = biNode.childNodes[1] as Node;
+      const boldText = liveNode.childNodes[1] as Node;
       const insideRange = document.createRange();
       insideRange.setStart(boldText, 0);
       insideRange.collapse(true);
-      const selection = document.getSelection()!;
       selection.removeAllRanges();
       selection.addRange(insideRange);
 
@@ -1147,13 +1171,13 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       await act(async () => {
         await flushFrames();
       });
-      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
 
       // 超过原 220ms 折叠窗口也不该自动收起（不再按输入停顿计时）
       await act(async () => {
         await new Promise((resolve) => window.setTimeout(resolve, 280));
       });
-      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
 
       // keydown 路径的 220ms 定时器：选区仍在节点内，到点也不折叠
       await act(async () => {
@@ -1162,12 +1186,12 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       await act(async () => {
         await new Promise((resolve) => window.setTimeout(resolve, 280));
       });
-      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
 
       // 选区整体跨过该节点（起点在节点前、终点在节点后）：同样保持展开
       const before = document.createTextNode('前');
       const after = document.createTextNode('后');
-      ir!.insertBefore(before, biNode);
+      ir!.insertBefore(before, liveNode);
       ir!.append(after);
       const spanRange = document.createRange();
       spanRange.setStart(before, 0);
@@ -1178,7 +1202,7 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       await act(async () => {
         await flushFrames();
       });
-      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
 
       // 选区移到节点外：selectionchange 立即折叠
       const other = document.createElement('p');
@@ -1193,7 +1217,7 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       await act(async () => {
         await flushFrames();
       });
-      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(false);
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(false);
 
       await act(async () => {
         root?.unmount();

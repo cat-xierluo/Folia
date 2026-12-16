@@ -1,5 +1,16 @@
 import { expect, type Page, test } from '@playwright/test';
 
+/**
+ * 行内 marker 的折叠规则（对齐 Obsidian live preview）：
+ * 光标或选区在粗体节点内时 `**` 保持可见，可直接编辑；选区离开节点后折叠。
+ *
+ * 本文件覆盖「输入 / 粘贴 / 退格」路径：这些操作完成后光标落在粗体节点之外
+ * （紧跟闭合 `**` 之后或后续文本中），因此 marker 折叠。每条用例先断言
+ * 「选区确实在粗体节点外」，再断言 marker 折叠，避免把结果误读成「输入停顿
+ * 就折叠」。光标留在节点内保持展开的行为由
+ * `iss-204-ir-marker-click-collapse.spec.ts` 覆盖。
+ */
+
 async function openWysiwygEditor(page: Page) {
   await page.goto('/');
   // 欢迎页没有编辑器——先经「新建」进入 WYSIWYG（ISS-88 起 TabBar「+」
@@ -28,10 +39,21 @@ async function expectBoldVisual(page: Page, expectedInnerText: string) {
   expect(Number(fontWeight), 'expected <strong> fontWeight to indicate bold').toBeGreaterThanOrEqual(600);
 }
 
+/** 光标/选区是否仍在第一个粗体节点内。 */
+async function selectionInsideBold(page: Page): Promise<boolean> {
+  return page.evaluate(() => {
+    const strong = document.querySelector('.wysiwyg-editor-pane .vditor-ir strong');
+    const selection = window.getSelection();
+    if (!strong || !selection || selection.rangeCount === 0) return false;
+    const range = selection.getRangeAt(0);
+    return strong.contains(range.startContainer) || strong.contains(range.endContainer);
+  });
+}
+
 async function expectNoExpandedMarker(page: Page) {
   // IR 节点展开 class 必须清除
   const expandCount = await page.locator('.vditor-ir__node--expand').count();
-  expect(expandCount, 'expected no IR `vditor-ir__node--expand` markers after pause/blur').toBe(0);
+  expect(expandCount, 'expected no IR `vditor-ir__node--expand` markers after selection leaves').toBe(0);
 
   // 所有 `**` marker 视觉上必须折叠为 0 宽（CSS: width:0; overflow:hidden;）
   const visibleMarkerWidth = await page.evaluate(() => {
@@ -49,35 +71,37 @@ async function expectNoExpandedMarker(page: Page) {
   expect(visibleMarkerWidth, 'expected every `**` marker to be visually collapsed (0 width/height)').toBeNull();
 }
 
-test.describe('ISS-151: Vditor IR `**` 加粗 marker 在停顿后自动折叠', () => {
-  test('连续逐字符输入 `**foo**` 后停顿，marker 自动折叠，加粗立即可见', async ({ page }) => {
+test.describe('行内 marker：输入/粘贴后光标在粗体外，marker 折叠', () => {
+  test('连续逐字符输入 `**foo**`：光标落在节点外，marker 折叠，加粗可见', async ({ page }) => {
     await openWysiwygEditor(page);
     await page.keyboard.type('**foo**', { delay: 40 });
-    // 等超过 IR_MARKER_COLLAPSE_DELAY_MS (220ms) 让 keydown timer 触发
     await page.waitForTimeout(350);
+    expect(await selectionInsideBold(page), 'caret should sit outside the bold node').toBe(false);
     await expectBoldVisual(page, 'foo');
     await expectNoExpandedMarker(page);
   });
 
-  test('一次性粘贴 `**foo**` 后停顿，marker 自动折叠，加粗立即可见', async ({ page }) => {
+  test('一次性粘贴 `**foo**`：光标落在节点外，marker 折叠，加粗可见', async ({ page }) => {
     await openWysiwygEditor(page);
     await page.keyboard.insertText('**foo**');
     await page.waitForTimeout(350);
+    expect(await selectionInsideBold(page), 'caret should sit outside the bold node').toBe(false);
     await expectBoldVisual(page, 'foo');
     await expectNoExpandedMarker(page);
   });
 
-  test('在已有文本中粘贴 `**foo**` 后停顿，marker 自动折叠，加粗立即可见', async ({ page }) => {
+  test('在已有文本中粘贴 `**foo**` 后继续输入：光标在节点外，marker 折叠', async ({ page }) => {
     await openWysiwygEditor(page);
     await page.keyboard.insertText('hello ');
     await page.keyboard.insertText('**foo**');
     await page.keyboard.insertText(' world');
     await page.waitForTimeout(350);
+    expect(await selectionInsideBold(page), 'caret should sit outside the bold node').toBe(false);
     await expectBoldVisual(page, 'foo');
     await expectNoExpandedMarker(page);
   });
 
-  test('退格：连续输入 `**foo**` 后加空格再退格，marker 不应回弹', async ({ page }) => {
+  test('退格：加空格再退格后光标仍在节点外，marker 不回弹', async ({ page }) => {
     await openWysiwygEditor(page);
     await page.keyboard.type('**foo**', { delay: 40 });
     await page.keyboard.press('Space');
@@ -86,6 +110,7 @@ test.describe('ISS-151: Vditor IR `**` 加粗 marker 在停顿后自动折叠', 
     await expectNoExpandedMarker(page);
     await page.keyboard.press('Backspace');
     await page.waitForTimeout(350);
+    expect(await selectionInsideBold(page), 'caret should stay outside the bold node').toBe(false);
     // 退格后应该仍保持加粗、不出现 marker
     await expectNoExpandedMarker(page);
     const strong = page.locator('.wysiwyg-editor-pane .vditor-ir strong').first();
@@ -102,4 +127,3 @@ test.describe('ISS-151: Vditor IR `**` 加粗 marker 在停顿后自动折叠', 
     await expectBoldVisual(page, 'foo');
   });
 });
-

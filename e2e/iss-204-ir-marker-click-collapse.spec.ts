@@ -137,4 +137,25 @@ test.describe('行内 marker：光标在内保持展开，离开后折叠', () =
       expect(await expandedNodeCount(page)).toBe(0);
     }
   });
+
+  test('代码块：点进去保持源码可编辑，点走后折叠', async ({ page }) => {
+    await seedOpenedDocument(page, '**前文**\n\n```js\nconst value = 1;\n```\n');
+    await page.goto('/');
+
+    const block = page.locator('.vditor-ir [data-type="code-block"]').first();
+    await expect(block.locator('.vditor-ir__preview')).toBeVisible({ timeout: 20_000 });
+
+    // 先点粗体留下一个待触发的折叠定时器，再进入代码块源码：
+    // 选区落在代码块内时必须保持展开，源码可编辑。
+    await page.locator('.vditor-ir strong').first().click();
+    await block.locator('.vditor-ir__preview').click();
+    await expect(block).toHaveClass(/vditor-ir__node--expand/);
+    await page.waitForTimeout(600);
+    await expect(block).toHaveClass(/vditor-ir__node--expand/);
+    await expect(block.locator('.vditor-ir__marker--pre')).toBeVisible();
+
+    // 点到其他段落：选区离开代码块，源码折叠。
+    await page.locator('.vditor-ir strong').first().click();
+    await expect(block).not.toHaveClass(/vditor-ir__node--expand/, { timeout: 3_000 });
+  });
 });
