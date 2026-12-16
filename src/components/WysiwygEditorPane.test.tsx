@@ -31,6 +31,7 @@ function renderWithProvider(node: React.ReactElement): React.ReactElement {
 type VditorInstanceOptions = Record<string, unknown> & {
   after?: () => void;
   input?: (value: string) => void;
+  keydown?: () => void;
 };
 
 type VditorConstructorCall = {
@@ -1093,11 +1094,9 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       });
     });
 
-    // ISS-76 配套：粗体/斜体节点的 marker 在文本两侧（`**foo**`），
-    // 展开时不会让光标视觉位移，仍按 220ms timer 折叠——保留「输入
-    // **foo** 时短暂看到 **」的 UX。本测试断言：标题立即折叠的同时，
-    // 粗体节点的 --expand 在 220ms 内仍保留（不被新逻辑误伤）。
-    it('ISS-76: 粗体/斜体节点仍按 220ms timer 折叠，不被立即折叠逻辑误伤', async () => {
+    // 行内 marker 折叠规则（对齐 Obsidian live preview）：选区仍在粗体节点内时
+    // 保持展开，超过 220ms 也不收起；选区离开节点后由 selectionchange 立即折叠。
+    it('行内 marker：选区在节点内保持展开，离开后折叠', async () => {
       let root: Root | null = null;
       const onChange = vi.fn();
 
@@ -1118,6 +1117,9 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       await act(async () => {
         call.options.after?.();
         await flushMicrotasks();
+        // 让外部值应用的 RAF 收尾（applyingExternalValue 复位），
+        // 否则下面的 input() 会被守卫提前 return，定时器路径测不到。
+        await flushFrames();
       });
 
       const ir = call.host.querySelector<HTMLElement>('.vditor-ir pre');
@@ -1138,13 +1140,85 @@ describe('WysiwygEditorPane 内联 SVG 显示 + sanitize (ISS-168 编辑器部�
       ir!.focus();
       ir!.dispatchEvent(new Event('beforeinput', { bubbles: true }));
 
-      // 下一帧（4 帧 RAF）之后立即断言：粗体仍展开（220ms 还没到）
+      // input 路径的 220ms 定时器：input 内部清洗可能重建 DOM，落定后再把选区放回节点内
       await act(async () => {
         call.options.input?.('**粗体**');
+      });
+      const liveNode = ir!.querySelector('p.vditor-ir__node') as HTMLElement;
+      liveNode.classList.add('vditor-ir__node--expand');
+      const liveText = liveNode.childNodes[1] as Node;
+      const inputRange = document.createRange();
+      inputRange.setStart(liveText, 0);
+      inputRange.collapse(true);
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(inputRange);
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 280));
+      });
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
+      // 选区落在粗体文字上（光标在行内格式内部）
+      const boldText = liveNode.childNodes[1] as Node;
+      const insideRange = document.createRange();
+      insideRange.setStart(boldText, 0);
+      insideRange.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(insideRange);
+
+      // 选区仍在节点内：selectionchange 不折叠
+      document.dispatchEvent(new Event('selectionchange'));
+      await act(async () => {
         await flushFrames();
       });
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
 
-      expect(biNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+      // 超过原 220ms 折叠窗口也不该自动收起（不再按输入停顿计时）
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 280));
+      });
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
+      // keydown 路径的 220ms 定时器：选区仍在节点内，到点也不折叠
+      await act(async () => {
+        call.options.keydown?.();
+      });
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 280));
+      });
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
+      // 选区整体跨过该节点（起点在节点前、终点在节点后）：判定相交，不主动收起
+      // （真实应用里 Vditor 只重展开选区所在节点，这里锁的是 rangeIntersectsNode 的语义）
+      const before = document.createTextNode('前');
+      const after = document.createTextNode('后');
+      ir!.insertBefore(before, liveNode);
+      ir!.append(after);
+      const spanRange = document.createRange();
+      spanRange.setStart(before, 0);
+      spanRange.setEnd(after, 0);
+      selection.removeAllRanges();
+      selection.addRange(spanRange);
+      document.dispatchEvent(new Event('selectionchange'));
+      await act(async () => {
+        await flushFrames();
+      });
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(true);
+
+      // 选区移到节点外：selectionchange 立即折叠
+      const other = document.createElement('p');
+      other.textContent = '其他段落';
+      ir!.append(other);
+      const outsideRange = document.createRange();
+      outsideRange.setStart(other.firstChild!, 0);
+      outsideRange.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(outsideRange);
+      document.dispatchEvent(new Event('selectionchange'));
+      await act(async () => {
+        await flushFrames();
+      });
+      expect(liveNode.classList.contains('vditor-ir__node--expand')).toBe(false);
 
       await act(async () => {
         root?.unmount();
@@ -1465,7 +1539,7 @@ describe('WysiwygEditorPane 标题光标漂移 + 复制残留 marker (ISS-106 / 
     expect(marker.hasAttribute('contenteditable')).toBe(false);
   });
 
-  it('#211: 新增跨 document 标题可折叠，非标题展开态与原行内延时保持', async () => {
+  it('#211: 新增跨 document 标题可折叠，行内展开态按选区是否在节点内决定', async () => {
     let root: Root | null = null;
     await act(async () => {
       root = createRoot(host);
@@ -1491,15 +1565,26 @@ describe('WysiwygEditorPane 标题光标漂移 + 复制残留 marker (ISS-106 / 
       await act(async () => { await flushMicrotasks(); });
       expect(foreignHeading.classList.contains('vditor-ir__node--expand')).toBe(false);
       expect(other.querySelectorAll('.vditor-ir__node--expand')).toHaveLength(4);
-      // Existing attribute-triggered inline timer still fires, without folding blocks.
+      // 选区落在行内节点内：属性触发的折叠定时器到点后仍保持展开。
       const inline = other.querySelector('span')!;
       inline.classList.remove('vditor-ir__node--expand');
       inline.classList.add('vditor-ir__node--expand');
+      const inlineRange = document.createRange();
+      inlineRange.selectNodeContents(inline);
+      inlineRange.collapse(true);
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(inlineRange);
       await act(async () => { await flushMicrotasks(); });
       expect(inline.classList.contains('vditor-ir__node--expand')).toBe(true);
       await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 280)); });
+      expect(inline.classList.contains('vditor-ir__node--expand')).toBe(true);
+      // 选区离开节点：selectionchange 立即折叠，块级节点同样收起。
+      selection.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+      await act(async () => { await flushMicrotasks(); });
       expect(inline.classList.contains('vditor-ir__node--expand')).toBe(false);
-      expect(other.querySelectorAll('div.vditor-ir__node--expand')).toHaveLength(3);
+      expect(other.querySelectorAll('div.vditor-ir__node--expand')).toHaveLength(0);
     } finally {
       frame.remove();
       await act(async () => { root?.unmount(); });

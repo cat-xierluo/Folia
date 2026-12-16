@@ -2,6 +2,12 @@
 
 All notable changes of this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **行内 Markdown 标记编辑**：光标或选区位于粗体、斜体、删除线、行内代码节点内时，`**`、`*`、`~~`、`` ` `` 保持可见，可直接点击编辑；选区离开节点后立即折叠，不再按 220ms 输入停顿强制收起。标题 `#` 标记保持原有立即折叠行为。
+
 ## [0.8.8] - 2026-12-15
 
 ### Added
