@@ -20,6 +20,8 @@ export interface Tab {
   isPlaceholder: boolean;
   /** 文件路径失效（磁盘文件被删 / 移动，重读失败）时为 true，UI 提示「文件已丢失」并引导另存为。 */
   pathInvalid?: boolean;
+  /** 恢复的草稿或重读期间的新编辑要先核对磁盘。忽略只隐藏提示，不能自动覆盖。 */
+  autoSaveGuard?: 'verify' | 'conflict' | 'dismissed';
 }
 
 export interface RecentFileEntry {

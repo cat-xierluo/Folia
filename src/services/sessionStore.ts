@@ -75,6 +75,8 @@ export function loadSession(label = 'main'): SessionState {
       && typeof tab.file.name === 'string' && typeof tab.file.content === 'string'
     ).map((tab) => {
       if (typeof tab.file.lastSavedContent !== 'string') {
+        // 缺失的基线不能当作已确认的空文件，否则会把云端占位空读当成版本一致。
+        if (tab.file.dirty && tab.file.path && tab.file.fileType !== 'docx') tab.autoSaveGuard = 'conflict';
         tab.file.lastSavedContent = tab.file.dirty ? '' : tab.file.content;
       }
       // 旧版会话剥离了 DOCX 预览，却仍把它标成可直接恢复。重启时也允许失效路径重试一次。
@@ -105,7 +107,7 @@ function omitDocxHtml(file: Tab['file']): Tab['file'] {
 
 // 只有干净且路径有效的标签可以从磁盘重建。无路径的旧草稿未必标过 dirty。
 function canReload(tab: Tab): boolean {
-  return Boolean(tab.file.path) && !tab.pathInvalid && !tab.file.dirty;
+  return Boolean(tab.file.path) && !tab.pathInvalid && !tab.file.dirty && !tab.autoSaveGuard;
 }
 
 function degradeTab(tab: Tab): Tab {

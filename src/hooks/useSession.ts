@@ -367,6 +367,10 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     dispatch({ type: 'markPathInvalid', id });
   }, []);
 
+  const setExternalChange = useCallback((id: string, path: string, status: NonNullable<Tab['autoSaveGuard']>) => {
+    dispatch({ type: 'setExternalChange', id, path, status });
+  }, []);
+
   const closeTab = useCallback(
     async (id: string, options?: CloseOptions) => {
       const tab = stateRef.current.tabs.find((t) => t.id === id);
@@ -461,6 +465,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     closeToRight,
     closeAll,
     markPathInvalid,
+    setExternalChange,
     updateActiveFile,
     replaceFileIfUnchanged,
     updateFile,

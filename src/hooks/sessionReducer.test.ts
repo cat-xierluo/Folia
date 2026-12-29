@@ -107,7 +107,11 @@ describe('bootstrapSessionForWindow', () => {
 
     const result = bootstrapSessionForWindow(loaded, 'main', [], false);
 
-    expect(result.tabs).toEqual([dirty, deletedContent, untitled]);
+    expect(result.tabs).toEqual([
+      { ...dirty, autoSaveGuard: 'verify' },
+      { ...deletedContent, autoSaveGuard: 'verify' },
+      untitled,
+    ]);
     expect(result.activeTabId).toBe(dirty.id);
     expect(result.recentFiles).toEqual(recentFiles);
     expect(JSON.stringify(loaded)).toBe(snapshot);
@@ -121,6 +125,39 @@ describe('bootstrapSessionForWindow', () => {
     expect(result.tabs[0].isPlaceholder).toBe(true);
     expect(result.tabs[0].file.content).toBe('');
     expect(result.activeTabId).toBe(result.tabs[0].id);
+  });
+
+  it('冲突提示被忽略也不能放开自动保存，移交、回收和失败回滚后再次提示', () => {
+    const tab = makeTabFromFile(file('原稿.md', '未保存', true));
+    const initial = stateWith([tab]);
+    const event = { type: 'setExternalChange' as const, id: tab.id, path: tab.file.path };
+    const conflict = sessionReducer(initial, { ...event, status: 'conflict' });
+    const dismissed = sessionReducer(conflict, { ...event, status: 'dismissed' });
+    const hidden = dismissed.tabs[0];
+    expect(hidden.autoSaveGuard).toBe('dismissed');
+    const after = [
+      bootstrapSessionForWindow(dismissed, 'main', []),
+      bootstrapSessionForWindow(dismissed, 'tab-window-test', [tab.id]),
+      sessionReducer(stateWith([]), { type: 'receiveTab', tab: hidden }),
+      sessionReducer(stateWith([]), { type: 'restoreTransfer', tab: hidden, index: 0, active: true }),
+      sessionReducer(stateWith([]), {
+        type: 'windowClosed', remainingTabIds: [tab.id], tabsById: { [tab.id]: hidden },
+      }),
+    ];
+    for (const state of after) expect(state.tabs).toEqual(conflict.tabs);
+    expect(hidden.autoSaveGuard).toBe('dismissed');
+  });
+
+  it('旧路径通知、过期保存结果不能更改现有冲突，成功另存后解除保护', () => {
+    const tab = makeTabFromFile(file('原稿.md', '修改', true));
+    const { id } = tab;
+    const notice = { type: 'setExternalChange' as const, id, path: tab.file.path, status: 'conflict' as const };
+    const state = sessionReducer(stateWith([tab]), notice);
+    const saved = { type: 'replaceFileIfUnchanged' as const, id, file: file('另存.md', '修改') };
+    expect(sessionReducer(state, { ...saved, expected: { ...tab.file } })).toBe(state);
+    const next = sessionReducer(state, { ...saved, expected: tab.file });
+    expect(next.tabs[0].autoSaveGuard).toBeUndefined();
+    expect(sessionReducer(next, notice)).toBe(next);
   });
 
   it('#202：关闭启动恢复不影响运行中的独立窗口显式接收已保存标签', () => {

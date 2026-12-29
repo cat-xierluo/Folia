@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useCallback, useReducer } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppLayout } from './AppLayout';
+import { sessionReducer, type SessionAction } from '../hooks/sessionReducer';
 import { __resetFileWatchServiceForTests } from '../services/fileWatchService';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -67,9 +68,10 @@ type SessionApi = {
   closeToRight: (id: string) => void;
   closeAll: () => void;
   markPathInvalid: (id: string) => void;
+  setExternalChange: (id: string, path: string, status: NonNullable<Tab['autoSaveGuard']>) => void;
   updateFile: (id: string, updater: (file: OpenedFile) => OpenedFile) => void;
   replaceFileIfUnchanged: (id: string, expected: OpenedFile, file: OpenedFile) => void;
-  updateActiveFile: ReturnType<typeof vi.fn>;
+  updateActiveFile: (updater: (file: OpenedFile) => OpenedFile) => void;
   updateActiveTabMeta: ReturnType<typeof vi.fn>;
   recordRecentFile: (file: OpenedFile) => void;
   removeRecentFile: (path: string) => void;
@@ -88,7 +90,23 @@ const sessionState: {
   updateCount: 0,
 };
 
-function buildSessionApi(): SessionApi {
+function useTestSession(): SessionApi {
+  // 外部变更及读盘回填沿用真实 reducer，确保测试观察到与应用相同的冲突生命周期。
+  const [, render] = useReducer((revision: number) => revision + 1, 0);
+  const apply = useCallback((action: SessionAction) => {
+    const state = { ...sessionState, recentFiles: [] };
+    const next = sessionReducer(state, action);
+    if (next === state) return;
+    sessionState.tabs = next.tabs;
+    if (action.type === 'replaceFileIfUnchanged' || action.type === 'updateActiveFile') sessionState.updateCount++;
+    render();
+  }, []);
+  const setExternalChange = useCallback<SessionApi['setExternalChange']>((id, path, status) => {
+    apply({ type: 'setExternalChange', id, path, status });
+  }, [apply]);
+  const replaceFileIfUnchanged = useCallback<SessionApi['replaceFileIfUnchanged']>((id, expected, file) => {
+    apply({ type: 'replaceFileIfUnchanged', id, expected, file });
+  }, [apply]);
   const cur = sessionState.tabs.find((t) => t.id === sessionState.activeTabId);
   const placeholder: OpenedFile = cur?.file ?? {
     path: '',
@@ -98,13 +116,9 @@ function buildSessionApi(): SessionApi {
     lastSavedContent: '',
     fileType: 'markdown',
   };
-  const updateActiveFile = vi.fn((updater: (prev: OpenedFile) => OpenedFile) => {
-    sessionState.updateCount += 1;
-    const idx = sessionState.tabs.findIndex((t) => t.id === sessionState.activeTabId);
-    if (idx < 0) return;
-    const newFile = updater(sessionState.tabs[idx].file);
-    sessionState.tabs[idx] = { ...sessionState.tabs[idx], file: newFile };
-  });
+  const updateActiveFile = useCallback<SessionApi['updateActiveFile']>((updater) => {
+    apply({ type: 'updateActiveFile', updater });
+  }, [apply]);
   return {
     tabs: sessionState.tabs,
     activeTabId: sessionState.activeTabId,
@@ -127,12 +141,8 @@ function buildSessionApi(): SessionApi {
       if (idx >= 0) sessionState.tabs[idx] = { ...sessionState.tabs[idx], pathInvalid: true };
     },
     updateFile: (id, updater) => { if (sessionState.activeTabId === id) updateActiveFile(updater); },
-    replaceFileIfUnchanged: (id, expected, file) => {
-      const idx = sessionState.tabs.findIndex((tab) => tab.id === id);
-      if (idx < 0 || sessionState.tabs[idx].file !== expected) return;
-      sessionState.updateCount++;
-      sessionState.tabs[idx] = { ...sessionState.tabs[idx], file };
-    },
+    setExternalChange,
+    replaceFileIfUnchanged,
     updateActiveFile,
     updateActiveTabMeta: vi.fn(),
     recordRecentFile: () => undefined,
@@ -182,7 +192,7 @@ vi.mock('../services/updateService', () => ({
 }));
 
 vi.mock('../hooks/useSession', () => ({
-  useSession: () => buildSessionApi(),
+  useSession: () => useTestSession(),
 }));
 
 vi.mock('../components/EditorPane', () => ({
@@ -370,6 +380,31 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
     expect(sessionState.tabs.find((tab) => tab.id === 'tab-1')?.file.content).toBe('tab-1 初始');
   });
 
+  it('同路径的多个干净标签共享读盘结果，所有未保存标签分别保留冲突', async () => {
+    const path = '/synthetic/同一份.md';
+    activateTab(path, false);
+    const first = sessionState.tabs[0];
+    const copy = (id: string, dirty: boolean) => ({
+      ...first, id, file: { ...first.file, dirty, content: id },
+    });
+    sessionState.tabs = [first, copy('clean', false), copy('draft1', true), copy('draft2', true)];
+    sessionState.activeTabId = 'draft2';
+    await act(async () => { root.render(<AppLayout />); });
+    const handler = getWatchChangedHandler();
+    await act(async () => {
+      handler({ payload: { path, kind: 'modify' } });
+      vi.advanceTimersByTime(160);
+      await flushPromises();
+    });
+    expect(fileWatchMock.watchFile).toHaveBeenCalledTimes(1);
+    expect(fileServiceMock.openPath).toHaveBeenCalledTimes(1);
+    expect(sessionState.tabs.map((t) => t.file.content)).toEqual(['新磁盘内容', '新磁盘内容', 'draft1', 'draft2']);
+    expect(host.textContent).toContain('文件已在外部修改');
+    sessionState.activeTabId = 'draft1';
+    await act(async () => { root.render(<AppLayout />); });
+    expect(host.textContent).toContain('文件已在外部修改');
+  });
+
   it('#227: 后台 dirty 标签收到 modify → 切回时显示外部修改提示', async () => {
     const mkTab = (id: string, path: string, dirty: boolean): Tab => ({
       id,
@@ -460,6 +495,33 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
 
     expect(fileServiceMock.openPath).toHaveBeenCalledTimes(2);
     expect(sessionState.tabs.find((tab) => tab.id === 'tab-1')?.file.content).toBe('新磁盘内容');
+  });
+
+  it('重读耗时超过自动保存周期时，新输入不会抢先覆盖外部修改', async () => {
+    const path = '/synthetic/慢读.md';
+    localStorage.setItem('folia-settings', JSON.stringify({ autoSave: true }));
+    activateTab(path, false);
+    const { saveFile } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
+    fileServiceMock.saveFile.mockImplementationOnce(saveFile);
+    persistMock.persistPendingImageAssets.mockResolvedValue({ replacements: [], failures: [] });
+    let finishRead!: (file: OpenedFile) => void;
+    fileServiceMock.openPath.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
+    await act(async () => { root.render(<AppLayout />); });
+    await act(async () => {
+      getWatchChangedHandler()({ payload: { path, kind: 'modify' } });
+      await vi.advanceTimersByTimeAsync(160);
+    });
+    expect(fileServiceMock.openPath).toHaveBeenCalledTimes(1);
+    const tab = sessionState.tabs[0];
+    sessionState.tabs = [{ ...tab, file: { ...tab.file, content: '后来输入', dirty: true } }];
+    await act(async () => { root.render(<AppLayout />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(900); });
+    expect(tauriCoreMock.invoke).not.toHaveBeenCalledWith('write_opened_document', expect.anything());
+    await act(async () => {
+      finishRead({ ...tab.file, content: '外部改动', lastSavedContent: '外部改动' });
+    });
+    expect(host.textContent).toContain('文件已在外部修改');
+    expect(sessionState.tabs[0].file.content).toBe('后来输入');
   });
 
   it('#227: 自动保存已开始准备时检测到外部修改，不写回磁盘', async () => {
