@@ -59,7 +59,7 @@ import { RecentFilesPage } from '../components/RecentFilesPage';
 import { ContextMenu } from '../components/ContextMenu';
 import { ConfirmCloseDialog, type ConfirmCloseResult } from '../components/ConfirmCloseDialog';
 import { SettingsPage } from '../components/SettingsPage';
-import type { SourceHeadingScrollRequest } from '../components/EditorPane';
+import type { SourceHeadingScrollRequest, SourceHistory } from '../components/EditorPane';
 import { useSession } from '../hooks/useSession';
 import { detectCurrentWindowLabel, requestMergeBack } from '../services/tabWindowService';
 
@@ -246,6 +246,7 @@ export function AppLayout() {
   // ISS-112：per-tab scrollTop 缓存（tabId → scrollTop）。不持久化——仅运行期
   // 在当前窗口内有效，重启 / 跨窗口 tear-off 不传递（跨窗口 scroll 恢复属后续增强）。
   const scrollPositionsRef = useRef<Map<string, number>>(new Map());
+  const [sourceHistory] = useState<SourceHistory>(() => new Map());
   // 当前正在跟踪滚动位置的 tabId（通常 = activeTabId，但放在 ref 中让 scroll
   // 监听器——只绑定一次——始终读到最新值，无需随 tab 切换重新 add/remove listener）。
   const trackedTabIdRef = useRef<string>('');
@@ -275,7 +276,8 @@ export function AppLayout() {
       .catch(() => {});
     return false;
   }, [imageAssetStore, t]);
-  const session = useSession(restorePreviousSession, prepareTransfer);
+  const flushEditor = useCallback(() => flushInputRef.current?.(), []);
+  const session = useSession(restorePreviousSession, prepareTransfer, flushEditor);
   const {
     activeFile: file,
     activeTab,
@@ -289,6 +291,14 @@ export function AppLayout() {
     updateActiveTabMeta,
     tearOffViaDrag,
   } = session;
+  useEffect(() => {
+    for (const [id, saved] of sourceHistory) {
+      const tab = session.tabs.find((item) => item.id === id);
+      if (!tab || tab.file.path !== saved.path || tab.file.content !== saved.content) {
+        sourceHistory.delete(id);
+      }
+    }
+  }, [session.tabs, sourceHistory]);
   // ISS-188 MAJOR-2：跟踪最新 activeTabId，让异步 reload（await openPath）后
   // 能校验「期间用户是否切走了 tab」，避免把 tab-A 的磁盘内容写到 tab-B。
   const activeTabIdRef = useRef(activeTabId);
@@ -407,7 +417,7 @@ export function AppLayout() {
   const [systemOpenChecked, setSystemOpenChecked] = useState(!isTauriRuntime);
   const [updateState, setUpdateState] = useState<UpdateInstallState>({ phase: 'idle' });
   // ISS-228（Issue #186）：当前活动编辑器（WYSIWYG / 源码）上报的撤销/重做
-  // API。WysiwygEditorPane 按标签 key 挂载、EditorPane 复用实例，两者切换
+  // API。两个编辑器均按标签 key 挂载，两者切换
   // 时旧的先报 null、新的再上报，AppLayout 只持有最新一份。
   const [historyApi, setHistoryApi] = useState<EditorHistoryApi | null>(null);
 
@@ -646,6 +656,23 @@ export function AppLayout() {
     return content;
   }, [imageAssetStore, t]);
 
+  // 已写入原文件后，即使用户继续输入或撤销，也要让未保存标记反映磁盘上的新基准。
+  // 另存到其他路径、换文件、外部冲突或已有更新的基准时，不把回执套在当前文档上。
+  const applyWriteResult = useCallback((id: string, before: OpenedFile, written: OpenedFile) => {
+    const tab = sessionTabsRef.current.find((item) => item.id === id);
+    if (!tab || written === before) return;
+    const current = tab.file;
+    if (current === before) {
+      replaceFileIfUnchanged(id, before, written);
+      return;
+    }
+    if (!before.path || before.path !== written.path || current.path !== before.path || tab.pathInvalid
+      || current.lastSavedContent !== before.lastSavedContent || externalSaveConflictsRef.current.has(id)) return;
+    replaceFileIfUnchanged(id, current, {
+      ...current, lastSavedContent: written.content, dirty: current.content !== written.content,
+    });
+  }, [replaceFileIfUnchanged]);
+
   // 保存、另存为和关闭确认共用同一流程。选好目标路径后再准备图片，只提交一次正文。
   const saveTab = useCallback(async (target: Tab, saveAs = false): Promise<boolean> => {
     const { file: snapshot, id } = target;
@@ -666,7 +693,10 @@ export function AppLayout() {
       });
       if (updated === snapshot || !updated.path) return false;
       // 等待对话框或写盘期间若又发生编辑，不用旧结果清除新草稿、解除冲突或关闭标签。
-      if (!isCurrent()) return false;
+      if (!isCurrent()) {
+        flushSync(() => applyWriteResult(id, snapshot, updated));
+        return false;
+      }
       if (externalSaveConflictsRef.current.get(id) === snapshot.path) {
         externalSaveConflictsRef.current.delete(id);
         pendingExternalChangesRef.current.delete(id);
@@ -675,14 +705,14 @@ export function AppLayout() {
           setExternalChangeBlocked(false);
         }
       }
-      flushSync(() => replaceFileIfUnchanged(id, snapshot, updated));
+      flushSync(() => applyWriteResult(id, snapshot, updated));
       setLastOpenedPath(updated.path);
       return true;
     } catch (error) {
       await notifyIoError('save', error);
       return false;
     }
-  }, [prepareContent, replaceFileIfUnchanged, notifyIoError]);
+  }, [prepareContent, applyWriteResult, notifyIoError]);
 
   const saveCurrent = useCallback((saveAs: boolean) => {
     flushInputRef.current?.();
@@ -1459,7 +1489,7 @@ export function AppLayout() {
           // 切到另一标签只取消尚未开始的写入。已完成的 IO 仍交给原标签的快照比较。
           if (updated === file || hasExternalConflict()) return;
           if (activeTabIdRef.current === activeTabId) flushInputRef.current?.();
-          replaceFileIfUnchanged(activeTabId, file, updated);
+          applyWriteResult(activeTabId, file, updated);
         })
         .catch((e) => console.error('Auto-save failed:', e));
     }, 800);
@@ -1467,7 +1497,7 @@ export function AppLayout() {
       cancelled = true;
       window.clearTimeout(timeout);
     };
-  }, [file, activeTabId, settings.autoSave, replaceFileIfUnchanged, reloading, activePathInvalid, prepareContent]);
+  }, [file, activeTabId, settings.autoSave, applyWriteResult, reloading, activePathInvalid, prepareContent]);
 
   useEffect(() => {
     if (!isTauriRuntime) return;
@@ -1647,6 +1677,8 @@ export function AppLayout() {
       <EditorPane
         key={activeTabId}
         documentId={activeTabId}
+        filePath={file.path}
+        history={sourceHistory}
         source={file.content}
         autoFocusKey={activeTabId}
         onChange={handleUserInput}

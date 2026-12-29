@@ -37,6 +37,8 @@ export interface SessionState {
 /** localStorage 持久化结构（带版本号，用于 schema 校验与未来迁移）。 */
 export interface PersistedSession extends SessionState {
   version: 1;
+  /** 仅在接收窗口完整写入移交正文时附上，普通备份不继承。 */
+  transferReceipt?: string;
 }
 
 /** 可重读的干净文档超过此长度时只存路径。未保存草稿只受会话总预算约束。 */

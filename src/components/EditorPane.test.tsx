@@ -46,7 +46,7 @@ vi.mock('@uiw/react-codemirror', () => {
 });
 
 vi.mock('@codemirror/lang-markdown', () => ({ markdown: () => ({} as never) }));
-vi.mock('@codemirror/commands', () => ({ undo: vi.fn(), redo: vi.fn() }));
+vi.mock('@codemirror/commands', () => ({ undo: vi.fn(), redo: vi.fn(), historyField: {} }));
 vi.mock('@codemirror/state', () => ({ EditorState: { tabSize: { of: () => ({}) } } }));
 vi.mock('@codemirror/view', () => ({
   EditorView: {

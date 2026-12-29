@@ -97,7 +97,7 @@ function textSize(tab: Tab): number {
   return tab.file.content.length + tab.file.lastSavedContent.length;
 }
 
-function serializeSession(session: SessionState): string | null {
+function serializeSession(session: SessionState, transferReceipt?: string): string | null {
   const tabs = session.tabs.map((tab) => {
     const copy = { ...tab, file: omitDocxHtml(tab.file) };
     if (tab.file.fileType === 'docx' && tab.file.path) return degradeTab(copy);
@@ -114,6 +114,7 @@ function serializeSession(session: SessionState): string | null {
     activeTabId: session.activeTabId,
     recentFiles: session.recentFiles,
     tabs,
+    transferReceipt,
   };
   const raw = JSON.stringify(persisted);
   if (raw.length <= SESSION_PERSIST_MAX_BYTES) return raw;
@@ -156,10 +157,13 @@ function partialSnapshot(session: SessionState, previous: SessionState): string 
   return null;
 }
 
-/** 仅在全部标签可恢复时返回 true。写入失败保留上次快照，由状态栏提示。 */
-export function saveSession(session: SessionState, label = 'main'): boolean {
+/** 仅在全部标签可恢复时返回 true。移交期间禁止部分写入覆盖唯一备份。 */
+export function saveSession(session: SessionState, label = 'main', options: {
+  requireComplete?: boolean;
+  transferReceipt?: string;
+} = {}): boolean {
   try {
-    const raw = serializeSession(session);
+    const raw = serializeSession(session, options.transferReceipt);
     if (raw !== null) {
       try {
         localStorage.setItem(sessionKey(label), raw);
@@ -168,18 +172,52 @@ export function saveSession(session: SessionState, label = 'main'): boolean {
         // 只压缩能从磁盘恢复的干净标签，保留所有未保存文本再试一次。
         if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') return false;
         const tabs = session.tabs.map((tab) => canReload(tab) ? degradeTab(tab) : tab);
-        const compact = serializeSession({ ...session, tabs });
+        const compact = serializeSession({ ...session, tabs }, options.transferReceipt);
         if (compact === null || compact.length >= raw.length) return false;
         localStorage.setItem(sessionKey(label), compact);
       }
       return true;
     }
+    if (options.requireComplete || options.transferReceipt) return false;
     const partial = partialSnapshot(session, loadSession(label));
     if (partial !== null) localStorage.setItem(sessionKey(label), partial);
     return false;
   } catch {
     return false;
   }
+}
+
+// 回执和目标会话在同一笔 setItem 中提交。只接受本次移交的编号，不依赖目标窗口
+// 仍然存活或能发回另一条 IPC。先安装监听，再发送，超时时再读一次已保存快照。
+export function awaitTransferReceipt(
+  targetLabel: string,
+  transfer: { id: string; expiresAt: number },
+  send: () => Promise<void>,
+): Promise<void> {
+  const key = sessionKey(targetLabel);
+  return new Promise((resolve, reject) => {
+    const matches = (raw: string | null) => {
+      if (!raw) return false;
+      try {
+        return JSON.parse(raw)?.transferReceipt === transfer.id;
+      } catch { return false; }
+    };
+    const finish = (accepted: boolean) => {
+      window.removeEventListener('storage', onChange);
+      window.clearTimeout(timeout);
+      if (accepted) resolve();
+      else reject(new Error('目标窗口未确认保存标签'));
+    };
+    const onChange = (event: StorageEvent) => {
+      if (event.key === key && matches(event.newValue)) finish(true);
+    };
+    const check = () => finish(matches(storedSnapshot(targetLabel)));
+    const timeout = window.setTimeout(check, Math.max(0, transfer.expiresAt - Date.now()));
+    window.addEventListener('storage', onChange);
+    void send().then(() => {
+      if (matches(storedSnapshot(targetLabel))) finish(true);
+    }, check);
+  });
 }
 
 export function clearSession(label = 'main', expected?: string): void {

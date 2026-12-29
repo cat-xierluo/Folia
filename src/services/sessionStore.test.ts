@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  awaitTransferReceipt,
   loadSession,
   savedWindowLabels,
   storedSnapshot,
@@ -94,6 +95,51 @@ describe('sessionStore.loadSession', () => {
   it('version 不匹配返回空会话', () => {
     localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ version: 99, tabs: [], activeTabId: '', recentFiles: [] }));
     expect(loadSession()).toEqual(emptySession());
+  });
+});
+
+describe('窗口移交回执', () => {
+  it('目标会话超出上限时不留下回执或部分接收的草稿', () => {
+    const first = makeTab('first', '保留原备份', true);
+    const incoming = makeTab('incoming', 'x'.repeat(SESSION_PERSIST_MAX_BYTES + 1), true);
+    const before = { ...emptySession(), tabs: [first], activeTabId: first.id };
+    expect(saveSession(before)).toBe(true);
+    const raw = storedSnapshot('main');
+    const next = { ...before, tabs: [first, incoming], activeTabId: incoming.id };
+    expect(saveSession(next, 'main', { transferReceipt: 'a' })).toBe(false);
+    expect(storedSnapshot('main')).toBe(raw);
+    expect(saveSession(next, 'main', { requireComplete: true })).toBe(false);
+    expect(storedSnapshot('main')).toBe(raw);
+  });
+
+  it('只接受目标窗口和当前请求对应的回执，普通备份不继承回执', async () => {
+    const first = makeTab('tab', '新正文', true);
+    const next = { ...emptySession(), tabs: [first], activeTabId: first.id };
+    const ticket = { id: 'specific', expiresAt: Date.now() + 2000 };
+    const done = vi.fn();
+    const pending = awaitTransferReceipt('main', ticket, async () => {}).then(done);
+    const receipt = JSON.stringify({ ...next, version: 1, transferReceipt: ticket.id });
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY + '.window.other', newValue: receipt }));
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: '{' }));
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: JSON.stringify({ transferReceipt: 'old' }) }));
+    await Promise.resolve();
+    expect(done).not.toHaveBeenCalled();
+    expect(saveSession(next, 'main', { transferReceipt: ticket.id })).toBe(true);
+    const saved = storedSnapshot('main');
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: saved }));
+    await pending;
+    expect(done).toHaveBeenCalledOnce();
+    expect(loadSession()).toEqual(next);
+    expect(saveSession(loadSession())).toBe(true);
+    expect(JSON.parse(storedSnapshot('main')!)).not.toHaveProperty('transferReceipt');
+  });
+
+  it('发送本身失败或等到截止仍无回执时拒绝移交', async () => {
+    const ticket = { id: 'failed', expiresAt: Date.now() + 1000 };
+    await expect(awaitTransferReceipt('main', ticket, async () => { throw new Error('send failed'); }))
+      .rejects.toThrow('未确认');
+    await expect(awaitTransferReceipt('main', { ...ticket, expiresAt: Date.now() }, async () => {}))
+      .rejects.toThrow('未确认');
   });
 });
 

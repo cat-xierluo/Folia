@@ -5,8 +5,8 @@ import { flushSync } from 'react-dom';
 import type { OpenedFile } from '../types/document';
 import { createEmptyFile } from '../types/document';
 import type { Tab, EditorMode, RightPanelMode } from '../types/session';
-import { sessionReducer, bootstrapSessionForWindow, sessionForWindowClose } from './sessionReducer';
-import { clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot } from '../services/sessionStore';
+import { sessionReducer, bootstrapSessionForWindow, sessionForWindowClose, newTabId } from './sessionReducer';
+import { awaitTransferReceipt, clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot } from '../services/sessionStore';
 import {
   closeTabWindow,
   onTabMergeBack,
@@ -42,7 +42,7 @@ export interface CloseOptions {
  * 多标签会话 hook。状态转换走纯函数 sessionReducer（已单测覆盖），
  * 本 hook 负责：初始化（启动恢复）、debounce 持久化草稿、派生 activeFile/editorMode 等。
  */
-export function useSession(reopenLastFile = true, prepareTransfer?: (id: string) => boolean) {
+export function useSession(reopenLastFile = true, prepareTransfer?: (id: string) => boolean, flushEditor?: () => void) {
   const [windowLabel] = useState(detectCurrentWindowLabel);
   const [state, dispatch] = useReducer(sessionReducer, undefined, () => {
     const initialTabIds = detectCurrentWindowTabIds();
@@ -60,11 +60,15 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
   const [persistFailedAt, setPersistFailedAt] = useState<number | null>(null);
   const closing = useRef(false);
   const recovered = useRef(new Map<string, string>());
-  const transferring = useRef(new Set<string>());
+  const transferring = useRef(new Map<string, Tab>());
 
   // 主窗口沿用 v1 键。每个独立窗口只写自己的快照，页面离开时也不能互相覆盖。
-  const persist = useCallback((snapshot: typeof state) => {
-    const ok = saveSession(snapshot, windowLabel);
+  const persist = useCallback((snapshot: typeof state, transferReceipt?: string, requireComplete = false) => {
+    // 交接中的标签已从编辑区撤下，防抖和 pagehide 快照仍须保留它。
+    const pending = Array.from(transferring.current.values()).filter((tab) =>
+      !snapshot.tabs.some((item) => item.id === tab.id));
+    const backup = pending.length ? { ...snapshot, tabs: [...snapshot.tabs, ...pending] } : snapshot;
+    const ok = saveSession(backup, windowLabel, { transferReceipt, requireComplete: requireComplete || pending.length > 0 });
     if (ok) {
       // 只有主窗口已保存合并结果，才能清理旧窗口的那一份。
       for (const [label, raw] of recovered.current) clearSession(label, raw);
@@ -123,6 +127,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
       return;
     }
     // 防止收到关闭通知后紧接着 pagehide，把合并前的状态写回并清掉唯一副本。
+    flushEditor?.();
     flushSync(() => dispatch({
       type: 'windowClosed',
       remainingTabIds: incoming.map((tab) => tab.id),
@@ -130,7 +135,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     }));
     recovered.current.set(label, raw);
     if (!persist(stateRef.current)) setPersistFailedAt(Date.now());
-  }, [persist, reopenLastFile, windowLabel]);
+  }, [persist, reopenLastFile, windowLabel, flushEditor]);
 
   // 异常退出没有 window:closed 事件。仅在有遗留快照时查询存活窗口，
   // 查询失败时保留快照，避免主窗口刷新时重复打开仍在编辑的标签。
@@ -153,7 +158,12 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     const current = stateRef.current;
     const index = current.tabs.indexOf(tab);
     if (index < 0 || transferring.current.has(tab.id) || closing.current) return false;
-    transferring.current.add(tab.id);
+    // 已有窗口没有预先写好的独立快照。发出事件前必须先存下源窗口的最新输入。
+    if (closeIfEmpty && !persist(current, undefined, true)) {
+      setPersistFailedAt(Date.now());
+      return false;
+    }
+    transferring.current.set(tab.id, tab);
     flushSync(() => dispatch({ type: 'removeTabById', id: tab.id }));
     const placeholderId = current.tabs.length === 1 ? stateRef.current.activeTabId : undefined;
     try {
@@ -168,13 +178,24 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
       transferring.current.delete(tab.id);
     }
     const next = stateRef.current;
-    if (!persist(next)) setPersistFailedAt(Date.now());
+    if (!persist(next)) {
+      setPersistFailedAt(Date.now());
+      return true; // 目标已经落盘，保留源窗口供用户处理其余未备份的标签。
+    }
     if (closeIfEmpty && windowLabel !== 'main' && !transferring.current.size && next.tabs.length === 1
       && next.tabs[0].id === placeholderId && next.tabs[0].isPlaceholder && !next.tabs[0].file.dirty) {
       await closeTabWindow(windowLabel);
     }
     return true;
   }, [persist, windowLabel]);
+
+  const transferToWindow = useCallback((tab: Tab, targetLabel: string) => {
+    if (targetLabel === windowLabel) return Promise.resolve(false);
+    const ticket = { id: newTabId(), expiresAt: Date.now() + 4000 };
+    return transfer(tab, () => awaitTransferReceipt(targetLabel, ticket, () => mergeBackTab({
+      tabId: tab.id, sourceLabel: windowLabel, targetLabel, dirty: tab.file.dirty, tab, transfer: ticket,
+    })), true);
+  }, [transfer, windowLabel]);
 
   // ISS-164：跨窗口事件订阅 → 本地 reducer dispatch。
   // - 主窗口：接收 window:closed / tab:merge-back 把 tab 收回。
@@ -190,13 +211,23 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
 
     // 主窗口：合并被撕回主窗口的 tab。
     unlistens.push(onTabMergeBack((payload: TabMergeBackPayload) => {
-      if (payload.targetLabel !== windowLabel) return;
+      if (payload.targetLabel !== windowLabel || closing.current) return;
       // 优先用 payload 携带的 tab 数据；缺失时尝试本地缓存；都没有则放弃。
       const incoming = payload.tab ?? liveTabsById()[payload.tabId];
-      if (!incoming) return;
+      if (!incoming || incoming.id !== payload.tabId || transferring.current.has(incoming.id)) return;
       // 去重：若本地已有同 id tab，忽略（避免重复）。
       if (stateRef.current.tabs.some((t) => t.id === incoming.id)) return;
-      dispatch({ type: 'receiveTab', tab: incoming });
+      const ticket = payload.transfer;
+      if (ticket && (!ticket.id || !Number.isFinite(ticket.expiresAt) || Date.now() >= ticket.expiresAt)) return;
+      flushEditor?.();
+      const action = { type: 'receiveTab' as const, tab: incoming };
+      const next = sessionReducer(stateRef.current, action);
+      // 先完整保存接收后的会话，再切到新标签。配额不足时由源窗口超时还原。
+      if (ticket && !persist(next, ticket.id)) {
+        setPersistFailedAt(Date.now());
+        return;
+      }
+      flushSync(() => dispatch(action));
     }));
 
     // 主窗口：被独立窗口关闭时回收残余 tab。
@@ -224,21 +255,14 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
         console.warn('useSession: drop-requested for unknown tab', payload.tabId);
         return;
       }
-      // 直接 emit merge-back（不弹 dirty 确认，drop 已隐含用户确认）。
-      await transfer(cached, () => mergeBackTab({
-        tabId: payload.tabId,
-        sourceLabel: payload.sourceLabel,
-        targetLabel: payload.targetLabel,
-        dirty: cached.file.dirty,
-        tab: cached,
-      }), true);
+      await transferToWindow(cached, payload.targetLabel);
     }));
 
     return () => {
       for (const fn of unlistens) fn();
     };
     // ISS-199:[] —— 监听器经 stateRef 读最新 state,不随每键编辑重绑。
-  }, [windowLabel, recoverWindow, prepareTransfer, transfer]);
+  }, [windowLabel, recoverWindow, prepareTransfer, transferToWindow, persist, flushEditor]);
 
   // ISS-164：独立窗口关窗前同步 tab 列表给 Rust，便于关闭时 emit 准确 remainingTabIds。
   const lastSyncedIds = useRef<string[]>([]);
@@ -387,16 +411,9 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
       if (prepareTransfer && !prepareTransfer(id)) return false;
       const current = stateRef.current.tabs.find((t) => t.id === id);
       if (!current) return false;
-      const payload: TabMergeBackPayload = {
-        tabId: id,
-        sourceLabel: windowLabel,
-        targetLabel: 'main',
-        dirty: current.file.dirty,
-        tab: current,
-      };
-      return transfer(current, () => mergeBackTab(payload), true);
+      return transferToWindow(current, 'main');
     },
-    [windowLabel, prepareTransfer, transfer]
+    [prepareTransfer, transferToWindow]
   );
 
   return {
