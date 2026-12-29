@@ -92,6 +92,23 @@ describe('htmlPresentationService', () => {
     ).toBe('/Users/demo/课程/260815 Agent + Skill：法律工作的AI变革_slides/slide_001.webp');
   });
 
+  it('migrates legacy local image and video references in HTML presentation but does not gain legacy script access', async () => {
+    const calls: string[] = [];
+    const url = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
+    const input = `<img src="${url('/Users/demo/docs/photo.png')}"><img src="${url('/Users/demo/.ssh/private.png')}"><img src="${url('/Users/demo/docs/not-media.js')}"><video src="${url('/Users/demo/docs/clip.mp4')}"></video><script src="${url('/Users/demo/docs/old.js')}"></script>`;
+    const html = await createHtmlPresentationDocumentWithLocalResources(input, {
+      filePath: '/Users/demo/docs/deck.html',
+      readFile: async (path) => {
+        calls.push(path);
+        return new Uint8Array([1, 2, 3]);
+      },
+    });
+    expect(calls).toEqual(['/Users/demo/docs/photo.png', '/Users/demo/docs/clip.mp4']);
+    expect(html).toContain('data:video/mp4;base64,AQID');
+    expect(html).toContain('data:image/png;base64,AQID');
+    expect(html).toContain(url('/Users/demo/docs/old.js'));
+  });
+
   it('does not resolve external, data, anchor, or protocol-relative resource URLs', () => {
     expect(resolveLocalResourcePath('/Users/demo/decks/case.html', 'https://example.test/a.js')).toBeUndefined();
     expect(resolveLocalResourcePath('/Users/demo/decks/case.html', 'data:text/plain,ok')).toBeUndefined();

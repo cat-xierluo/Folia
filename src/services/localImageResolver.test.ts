@@ -161,6 +161,35 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     expect(container.querySelector('img')?.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
   });
 
+  it('migrates legacy desktop asset URLs through the controlled media command without double decoding', async () => {
+    const { resolveLocalImages: resolve } = await importFresh();
+    const posix = '/Users/demo/docs/图片%20.png';
+    const windows = 'C:\\Users\\demo\\docs\\photo.png';
+    const container = createContainerWithImages([
+      { src: `asset://localhost/${encodeURIComponent(posix)}` },
+      { src: `http://asset.localhost/${encodeURIComponent(windows)}` },
+      { src: `https://asset.localhost/${encodeURIComponent('/Users/demo/docs/banner.png')}` },
+    ]);
+    await resolve(container, '/case/note.md');
+    expect(invokedPaths).toEqual([posix, 'C:/Users/demo/docs/photo.png', '/Users/demo/docs/banner.png']);
+    expect([...container.querySelectorAll('img')].every((img) =>
+      img.getAttribute('src')?.startsWith('data:image/png;base64,'))).toBe(true);
+  });
+
+  it('does not treat relative, protected or lookalike asset URLs as controlled local media', async () => {
+    const { resolveLocalImages: resolve } = await importFresh();
+    const sources = [
+      'asset://localhost/relative.png',
+      `asset://localhost/${encodeURIComponent('/Users/demo/.ssh/private.png')}`,
+      `https://asset.localhost.example/${encodeURIComponent('/Users/demo/docs/photo.png')}`,
+      `http://asset.localhost:9999/${encodeURIComponent('/Users/demo/docs/photo.png')}`,
+    ];
+    const container = createContainerWithImages(sources.map((src) => ({ src })));
+    await resolve(container, '/case/note.md');
+    expect(invokedPaths).toEqual([]);
+    expect([...container.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toEqual(sources);
+  });
+
   it('skips data: URIs', async () => {
     const { resolveLocalImages: resolve } = await importFresh();
     const container = createContainerWithImages([{ src: 'data:image/png;base64,abc123' }]);

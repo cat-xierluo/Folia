@@ -1,3 +1,5 @@
+import { legacyAssetResourceUrl } from './legacyAssetUrl';
+
 export const HTML_PRESENTATION_BRIDGE_SOURCE = 'folia-html-presentation-bridge';
 export const FOLIA_PRESENTATION_BRIDGE_ID = HTML_PRESENTATION_BRIDGE_SOURCE;
 export const FOLIA_PRESENTATION_MESSAGE_TYPE = 'folia-html-presentation';
@@ -323,7 +325,16 @@ async function inlineBinaryElementAttribute(
     const value = element.getAttribute(attributeName);
     if (!value) return;
 
-    const resource = await readLocalResource(filePath, value, readFile);
+    const legacy = legacyAssetResourceUrl(value);
+    if (legacy !== undefined) {
+      const path = resolveLocalResourcePath(filePath, legacy);
+      // Only migrate legacy binary media references; do not grant new legacy
+      // script, stylesheet, or arbitrary presentation-file access.
+      if (!path || !/\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg|mp4|webm|ogv|mp3|wav|ogg|m4a|aac)$/i.test(path)) {
+        return;
+      }
+    }
+    const resource = await readLocalResource(filePath, legacy ?? value, readFile);
     if (!resource) return;
 
     const mimeType = mimeTypeForPath(resource.path);

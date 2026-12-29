@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { resolveLocalResourcePath } from './htmlPresentationService';
+import { legacyAssetResourceUrl } from './legacyAssetUrl';
 
 /**
  * ISS-206 / Issue #138：本地媒体解析通路由「convertFileSrc → asset 协议」
@@ -11,7 +12,8 @@ import { resolveLocalResourcePath } from './htmlPresentationService';
  * scope 限制，且与 ISS-201「持久 IO 收敛到自定义命令」同向——命令端有
  * 绝对路径 / denied-root 黑名单 / 扩展名白名单 / 20MB 上限四层约束。
  *
- * 幂等：data:/blob:/http(s):/file:// 等外部 URL 原样跳过（isExternalOrDataUrl）。
+ * 幂等：data:/blob:/http(s):/file:// 等外部 URL 原样跳过；旧 Tauri asset URL
+ * 仅迁移到受控本地媒体读取，不再依赖整个 HOME 协议作用域。
  * 失败语义：命令 Err（超限 / 扩展名不支持 / 文件不存在）→ 返回 null →
  * 保留原 src，编辑器按既有占位逻辑显示。
  *
@@ -75,8 +77,8 @@ async function readMediaAsDataUrl(absolutePath: string): Promise<string | null> 
 /**
  * `true` if `rawSrc` is an absolute URL, data URI, blob URI, protocol-relative
  * URL, or hash-only fragment that must be left untouched (not a local relative
- * path). Also recognises legacy converted Tauri asset URLs so the pass is
- * idempotent over stale DOM state from before the ISS-206 migration.
+ * path). Recognized legacy Tauri URLs are handled first by resolveSingleUrl;
+ * other asset-scheme values must never fall through to relative paths.
  */
 function isExternalOrDataUrl(rawSrc: string): boolean {
   const value = rawSrc.trim();
@@ -97,8 +99,9 @@ function isExternalOrDataUrl(rawSrc: string): boolean {
 
 /** Resolve a single relative URL to a data URL, or `null` if it must be left as-is. */
 async function resolveSingleUrl(rawSrc: string, filePath: string): Promise<string | null> {
-  if (isExternalOrDataUrl(rawSrc)) return null;
-  const absolutePath = resolveLocalResourcePath(filePath, rawSrc);
+  const legacy = legacyAssetResourceUrl(rawSrc);
+  if (legacy === undefined && isExternalOrDataUrl(rawSrc)) return null;
+  const absolutePath = resolveLocalResourcePath(filePath, legacy ?? rawSrc);
   if (!absolutePath) return null;
   return readMediaAsDataUrl(absolutePath);
 }
@@ -169,7 +172,8 @@ async function resolveCssUrls(text: string, filePath: string): Promise<string> {
  * against the currently-open file's directory, then loaded through the
  * `read_media_as_data_url` command.
  *
- * Idempotent: absolute URLs / data URIs / stale asset URLs are left untouched.
+ * Idempotent: external URLs / data URIs are left untouched; recognized legacy
+ * desktop asset URLs are migrated through the same controlled media path.
  * Paths that traverse into sensitive directories (see `isSensitivePath` in
  * `htmlPresentationService`) are refused and the original attribute is
  * preserved.

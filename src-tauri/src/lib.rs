@@ -656,7 +656,7 @@ fn media_mime_type(path: &Path) -> Option<&'static str> {
 
 /// ISS-206 / Issue #138：读本地媒体文件字节并编码为 data URL。
 ///
-/// 背景：asset 协议 scope 仅 `$HOME/**`（tauri.conf.json assetProtocol），
+/// 背景：旧 asset 协议 scope 仅 `$HOME/**`（现已停止注册广泛 asset 协议），
 /// `$HOME` 之外的图片（/tmp、外置卷）一律 `asset protocol not configured
 /// to allow the path` → 编辑器显示「图片数据损坏」占位。改由受控命令读
 /// 字节转 data URI，天然不受 asset scope 限制，且与 ISS-201「持久 IO 收敛
@@ -2926,6 +2926,28 @@ mod tests {
       .unwrap();
     assert_eq!(decoded, payload);
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn controlled_media_reads_preserve_unicode_and_literal_percent_paths() {
+    use base64::Engine as _;
+    use tauri::ipc::IpcResponse;
+    let dir = media_test_dir("migrated-legacy-asset");
+    let png = dir.join("示例%20图.png");
+    let payload = b"\x89PNG\r\n\x1a\n-fake-png-bytes";
+    std::fs::write(&png, payload).unwrap();
+    // 上游兼容层将旧 asset URL 解码一次，这里的路径含字面量 %20。
+    // 两条真实 native 读盘命令都必须保留文件名并返回原始字节。
+    let path = png.to_string_lossy().into_owned();
+    let url = read_media_as_data_url(path.clone()).unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+      .decode(url.rsplit(',').next().unwrap()).unwrap();
+    assert_eq!(decoded, payload);
+    match read_presentation_resource(path).unwrap().body().unwrap() {
+      tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, payload),
+      _ => panic!("expected raw presentation resource bytes"),
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   /// 白名单外扩展名拒绝（任意二进制不可读出）。
