@@ -739,6 +739,13 @@
 - [x] **恢复副本中的公式与字面内容** 旧版单测和生产入口都复现公式中链接形文本被改写。含公式标记或 YAML 文档头时用内置 Lute 核对真实地址，同名公式正文、元数据逐字保留。修订后路径与重读单测 63/63，开发入口同时核对公式原文、列表图片、样式和重开后解码。全套回归按最终提交另核。
 - [x] **恢复任务取消时避免重复读盘** [CI 运行 52485436762](https://github.com/cat-xierluo/Folia/actions/runs/52485436762) 的开发入口在重新挂载后收到两次读取，生产入口一次。模块加载后先检查任务是否已经取消，读盘后再核对当前快照。保留原有精确次数断言，并在图片解码后再次确认只读一次。开发入口复测 4/4，含 DOCX、读取失败和两项图片恢复。
 
+### npm 生产依赖安全补丁（2026-12-29 安全专项）
+
+- **依据：** GitHub reviewed 官方公告库快照 `2c4d7567`，本地读取 38,917 条 reviewed 公告（8,461 条 npm），同一 semver 算法匹配锁定 338 个版本、503 个相关依赖公告条目；无不能解析的锁版本或范围。基线 72 条版本匹配，其中生产 19（11 HIGH、3 MODERATE、5 LOW），开发 53（含 2 CRITICAL）。版本匹配不代表实际运行可利用。
+- **范围：** 仅 DOMPurify 3.5.0、Mammoth 1.12.3、其 xmldom 0.8.15、docx 的 nanoid 5.1.16 与同时解析的开发 nanoid 3.3.20；其余锁版本不变。应用实际使用 Mammoth 转换不可信 DOCX 并以 DOMPurify 清洗；保留现有清洗选项，不增加权限、不引入依赖。
+- [x] 同一公告库复核：72→51，19 条生产匹配及 2 条开发 HIGH 消除，无新增；仍有 51 条开发匹配（2 CRITICAL、21 HIGH、23 MODERATE、5 LOW）。开发 Vite 的 critical 条件为网络暴露开发服务器；本仓默认本机，测试显式回环。cross-spawn 的 critical 条件为 Windows batch 命令与不可信参数；另行验证开发工具兼容，不在生产补丁中扩大更新。
+- [x] `npm ci --ignore-scripts` 成功（首次 registry ECONNRESET，标准限次重试成功）；新增真实合成 DOCX 通过 Folia Mammoth+DOMPurify 的正文、表格和标签字面量回归，最终 typecheck、严格 lint、Vitest 86 文件 / 1114 项、生产 build（最大 JS chunk 372.77 kB）、Rust 95 项与 cargo check 通过。临时隔离配置使用已有 Chromium 1255，文档完整性（含真实 DOCX 旧标签恢复）、布局、富媒体、资源错误矩阵、动态 SVG 共 148/148 通过；未实测原生 Windows/WebView，CI 待回执，未合并。
+
 ### 项目审计与优化（2026-12-29）
 
 - **来源与状态** 用户要求审计并优化 Folia。本轮完成本地候选和后台验收，后续修订与交付见上方 PR 复核记录。用户可见变化见 [CHANGELOG](../CHANGELOG.md)，保存与恢复的取舍见 [DECISIONS](DECISIONS.md)。
