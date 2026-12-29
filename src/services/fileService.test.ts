@@ -205,6 +205,20 @@ describe('fileService', () => {
     expect(file.content).toBe('![原图](./old.png) ![新图](blob:tmp)');
   });
 
+  it('恢复副本的样式地址无法换算时，保留原始副本且不写图片或正文', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    const file = {
+      ...createEmptyFile(), resourceBasePath: '/case/original.md', dirty: true,
+      content: '<style>.bg{background:url(./证据\\ 照片.png)}</style>',
+    };
+    const prepare = vi.fn();
+    dialogMock.save.mockResolvedValueOnce('/out/copy.md');
+    await expect(saveFile(file, prepare)).rejects.toThrow(/CSS.*原目录/);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(tauriCoreMock.invoke).not.toHaveBeenCalled();
+    expect(file).toMatchObject({ dirty: true, path: '', resourceBasePath: '/case/original.md' });
+  });
+
   it('取消有原路径的另存为时不准备图片、不写回原稿', async () => {
     const file = { ...createEmptyFile(), path: '/tmp/原稿.md', dirty: true };
     const prepare = vi.fn();

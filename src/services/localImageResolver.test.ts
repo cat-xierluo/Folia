@@ -65,6 +65,20 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     return container;
   }
 
+  it('异目录另存后重新解析 HTML 样式和样式块时读取原图', async () => {
+    const { resolveLocalImages } = await importFresh();
+    const { rebaseDocumentResources } = await import('./rebaseDocumentResources');
+    const original = '/case/附件/原件.html';
+    const saved = '/case/副本/结果.html';
+    const html = '<div style="background:url(./cover.png)">图一</div><style>.a {background:url(./bg.png)}</style>';
+    const container = document.createElement('div');
+    container.innerHTML = rebaseDocumentResources(html, original, saved, 'html');
+    await resolveLocalImages(container, saved);
+    expect(invokedPaths.slice().sort()).toEqual(['/case/附件/bg.png', '/case/附件/cover.png']);
+    expect(container.querySelector('div')?.getAttribute('style')).toContain('data:image/png');
+    expect(container.querySelector('style')?.textContent).toContain('data:image/png');
+  });
+
   it('does nothing when filePath is undefined', async () => {
     const { resolveLocalImages: resolve } = await importFresh();
     const container = createContainerWithImages([{ src: './photo.webp' }]);

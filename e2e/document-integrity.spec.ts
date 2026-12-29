@@ -715,6 +715,43 @@ test('窗口交接恢复副本沿用原目录预览图片，异目录保存后 W
   expect(await media[0].async('base64')).toBe('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
 });
 
+test('窗口交接恢复副本异目录另存后，重开仍可读取列表续行的图片和样式中的相对地址', async ({ page }) => {
+  const text = [
+    '- 证据',
+    '    ![证物](./原稿.assets/pic.png)',
+    '',
+    '<div style="background:url(./cover.png)">封面</div>',
+    '<style>.证据 { background:url("./bg.png") }</style>',
+  ].join('\n');
+  await openDocument(page, '', { backup: { text, editor: 'source', dirty: true } });
+  await page.getByRole('button', { name: '打开备份副本' }).click();
+  await expect(page.locator('.cm-content')).toContainText('证物');
+  await page.keyboard.press('Control+s');
+  const saved = text.replaceAll('./', 'case/./');
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe(saved);
+  // 模拟从磁盘重新打开，确保测试不依赖内存中的旧路径或已缓存的图片。
+  await page.evaluate(() => {
+    const disk = sessionStorage.getItem('disk')!;
+    sessionStorage.setItem('external', disk);
+    sessionStorage.removeItem('read_media_as_data_url');
+  });
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('folia.session.v1')!).tabs[0]?.file.path))
+    .toBe('/synthetic/一 审.md');
+  await page.addInitScript(() => {
+    const root = JSON.parse(localStorage.getItem('folia.session.v1')!);
+    const tab = root.tabs[0];
+    tab.draftPersisted = false;
+    tab.file.content = tab.file.lastSavedContent = '';
+    tab.editorMode = 'wysiwyg';
+    localStorage.setItem('folia.session.v1', JSON.stringify(root));
+  });
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
+  const image = page.locator('.vditor-ir .vditor-reset li img').first();
+  await expect(image).toHaveAttribute('src', /^data:image\/png/);
+  await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBe(1);
+});
+
 test('窗口交接未被接收时恢复源标签并拒绝迟到的旧请求', async ({ page, context }) => {
   const child = await context.newPage();
   await startMergeBack(page, child);

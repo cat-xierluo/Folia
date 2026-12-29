@@ -1,3 +1,5 @@
+import { commonmarkLanguage } from '@codemirror/lang-markdown';
+
 /** 只换算相对地址，保留正文格式，不读取资源。 */
 
 type FilePath = { root: string; dirs: string[]; windows: boolean };
@@ -78,11 +80,85 @@ function hasPathEntity(url: string): boolean {
 
 type Edit = { start: number; end: number; value: string };
 
+// 使用源码编辑器已有的 Markdown 语法树区分列表续行、引用和真正的代码。
+// 只取原文位置，不重新序列化 Markdown，以免改动复杂表格、转义或换行。
+function markdownRegions(text: string) {
+  const code = new Map<number, number>();
+  const html = new Map<number, number>();
+  commonmarkLanguage.parser.parse(text).iterate({
+    enter({ name, from, to }) {
+      if (name === 'InlineCode') code.set(from, to);
+      else if (name === 'FencedCode' || name === 'CodeBlock') {
+        code.set(text.lastIndexOf('\n', from - 1) + 1, to);
+      } else if (name === 'HTMLBlock') html.set(from, to);
+      else return;
+      return false;
+    },
+  });
+  return { code, html };
+}
+
+// 扫描静态 CSS 中的 url() 和 @import。只改写地址本身，跳过普通字符串和注释。
+function visitCssUrls(css: string, visit: (start: number, end: number) => void) {
+  const uncertain = () => new Error('无法可靠换算 CSS 资源地址，请在原目录另存');
+  const quotedEnd = (start: number) => {
+    for (let i = start + 1; i < css.length; i++) {
+      if (css[i] === '\\') i++;
+      else if (css[i] === css[start]) return i;
+    }
+    throw uncertain();
+  };
+  const tokens = /\/\*|["']|@import\b|[-\w]+\(?|\\/gi;
+  let match: RegExpExecArray | null;
+  let importing = false;
+  while ((match = tokens.exec(css))) {
+    const token = match[0].toLowerCase();
+    if (token === '/*') {
+      const close = css.indexOf('*/', tokens.lastIndex);
+      if (close < 0) throw uncertain();
+      tokens.lastIndex = close + 2;
+      continue;
+    }
+    if (token === '@import') { importing = true; continue; }
+    if (token === '\\' || token === 'image-set(' || token === '-webkit-image-set(') throw uncertain();
+    const quoted = token === '"' || token === "'";
+    if (quoted && !importing) {
+      tokens.lastIndex = quotedEnd(match.index) + 1;
+      continue;
+    }
+    if (importing && !quoted && token !== 'url(') throw uncertain();
+    importing = false;
+    if (!quoted && token !== 'url(') continue;
+    let i = quoted ? match.index : tokens.lastIndex;
+    while (/\s/.test(css[i])) i++;
+    let start = i;
+    let end: number;
+    if (css[i] === '"' || css[i] === "'") {
+      start++;
+      end = quotedEnd(i);
+      i = end + 1;
+    } else {
+      while (i < css.length && !/[\s)]/.test(css[i])) i++;
+      end = i;
+      if (/['"(]/.test(css.slice(start, end))) throw uncertain();
+    }
+    if (!quoted) {
+      while (/\s/.test(css[i])) i++;
+      if (css[i++] !== ')') throw uncertain();
+    }
+    const url = css.slice(start, end);
+    if (isRelativeUrl(url) && (hasPathEntity(url) || url.includes('\\') || url.includes('/*'))) throw uncertain();
+    visit(start, end);
+    tokens.lastIndex = i;
+  }
+  if (importing) throw uncertain();
+}
+
 /** 只给可识别的相对链接和静态媒体属性加目录前缀，保留原转义、查询、片段和书写格式。 */
 export function rebaseDocumentResources(
   content: string, fromPath: string, toPath: string, fileType: 'markdown' | 'html' | 'docx',
 ): string {
-  if (!content || fileType === 'docx') return content;
+  if (!content || fileType === 'docx' || (!content.includes('<') && !content.includes('['))) return content;
   const prefix = relativeDirectory(fromPath, toPath);
   if (prefix === '') return content;
   const edits: Edit[] = [];
@@ -103,6 +179,11 @@ export function rebaseDocumentResources(
     return count % 2 === 1;
   };
   const skipEscape = (i: number) => content[i] === '\\' && i + 1 < content.length ? i + 2 : i + 1;
+  const rebaseCss = (start: number, end: number) => {
+    const css = content.slice(start, end);
+    if (!/url|@import|image-set|\\/i.test(css)) return;
+    visitCssUrls(css, (a, b) => rebase(start + a, start + b));
+  };
 
   // 按完整标签处理，避开属性中的文本、注释和脚本。
   const wanted: Record<string, string[]> = {
@@ -143,9 +224,10 @@ export function rebaseDocumentResources(
       const close = new RegExp(`<\\/\\s*${name}\\s*>`, 'ig');
       close.lastIndex = end + 1;
       const found = close.exec(content);
+      if (name === 'style') rebaseCss(end + 1, found?.index ?? content.length);
       return found ? close.lastIndex : content.length;
     }
-    if (match[1] || !Array.isArray(wanted[name])) return end + 1;
+    if (match[1]) return end + 1;
     let i = start + match[0].length;
     while (i < end) {
       while (i < end && /[\s/]/.test(content[i])) i++;
@@ -162,7 +244,11 @@ export function rebaseDocumentResources(
       while (i < end && (delimiter ? content[i] !== delimiter : !/[\s>]/.test(content[i]))) i++;
       const valueEnd = i;
       if (delimiter && content[i] === delimiter) i++;
-      if (!wanted[name].includes(attr)) continue;
+      if (attr === 'style') {
+        rebaseCss(valueStart, valueEnd);
+        continue;
+      }
+      if (!Array.isArray(wanted[name]) || !wanted[name].includes(attr)) continue;
       const processUrl = (a: number, b: number) => {
         while (a < b && /\s/.test(content[a])) a++;
         while (b > a && /\s/.test(content[b - 1])) b--;
@@ -242,47 +328,25 @@ export function rebaseDocumentResources(
     return content[i] === ')' ? i + 1 : -1;
   };
 
-  let fence = '';
-  let htmlBlock = false;
+  const regions = fileType === 'markdown' ? markdownRegions(content) : undefined;
+  let htmlEnd = 0;
   let i = 0;
   // 先记录左方括号，遇到右方括号再解析目的地，避免在长行上反复扫描后缀。
   const labels: number[] = [];
   let lineStart = 0;
-  let codeLimit = -1;
   while (i < content.length) {
+    const codeEnd = regions?.code.get(i);
+    if (codeEnd !== undefined && codeEnd > i) { i = codeEnd; continue; }
+    htmlEnd = regions?.html.get(i) ?? htmlEnd;
+    const htmlBlock = i < htmlEnd;
     if (fileType === 'markdown' && (i === 0 || content[i - 1] === '\n')) {
       lineStart = i;
       const end = content.indexOf('\n', i);
       const lineEnd = end < 0 ? content.length : end;
       const line = content.slice(i, lineEnd).replace(/\r$/, '');
-      const unquotedLine = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
-      if (/^\s*$/.test(unquotedLine)) {
-        htmlBlock = false;
-        labels.length = 0;
-      }
-      if (!fence && !htmlBlock && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>)/i.test(unquotedLine)) {
-        htmlBlock = true;
-      }
-      // 引用或列表容器内也可能有代码围栏。
-      const container = '(?:(?: {0,3}>[ \\t]?)|(?: {0,3}(?:[-+*]|\\d+[.)])[ \\t]+))* {0,3}';
-      if (!htmlBlock && fence) {
-        const closing = new RegExp(`^${container}(\`+|~+)[ \\t]*$`).exec(line);
-        if (closing && closing[1][0] === fence[0] && closing[1].length >= fence.length) fence = '';
-        i = end < 0 ? content.length : end + 1;
-        continue;
-      }
-      const opening = htmlBlock ? null : new RegExp(`^${container}(\`{3,}|~{3,})`).exec(line);
-      if (opening) {
-        labels.length = 0;
-        fence = opening[1];
-        i = end < 0 ? content.length : end + 1;
-        continue;
-      }
-      if (!htmlBlock && /^(?: {4}|\t| {0,3}(?:[-+*]|\d+[.)]) {5,})/.test(unquotedLine)) {
-        i = end < 0 ? content.length : end + 1;
-        continue;
-      }
-      const ref = htmlBlock ? null : new RegExp(`^${container}\\[(?:[^\\]\\\\\\r\\n]|\\\\.)+\\]:[ \\t]*`).exec(line);
+      if (/^(?:[ \t]*>)*[ \t]*$/.test(line)) labels.length = 0;
+      const ref = htmlBlock ? null
+        : /^(?:[ \t]*(?:>|(?:[-+*]|\d+[.)])(?=[ \t])))*[ \t]*\[(?:[^\]\\\r\n]|\\.)+\]:[ \t]*/.exec(line);
       if (ref) {
         const dest = destination(i + ref[0].length, true);
         if (dest && tailEnd(dest.after, true) >= 0) rebase(dest.start, dest.end, true);
@@ -297,32 +361,12 @@ export function rebaseDocumentResources(
       const next = tagAt(i);
       if (next !== i) { i = next; continue; }
     }
-    if (fileType === 'markdown' && !htmlBlock && content[i] === '`' && !escaped(i)) {
-      let endTicks = i;
-      while (content[endTicks] === '`') endTicks++;
-      const ticks = content.slice(i, endTicks);
-      let candidate = endTicks;
-      let close = -1;
-      // 未配对的反引号不能遮住下一段。相邻代码段共享同一个段落边界。
-      if (endTicks > codeLimit) {
-        const boundary = /\r?\n(?:[ \t]*\r?\n| {0,3}(?:`{3,}|~{3,}))/.exec(content.slice(endTicks));
-        codeLimit = boundary ? endTicks + boundary.index : content.length;
-      }
-      while ((candidate = content.indexOf(ticks, candidate)) >= 0) {
-        if (candidate >= codeLimit) break;
-        if (content[candidate - 1] !== '`' && content[candidate + ticks.length] !== '`') { close = candidate; break; }
-        candidate += ticks.length;
-      }
-      if (close >= 0) { i = close + ticks.length; continue; }
-      i = endTicks;
-      continue;
-    }
     if (fileType === 'markdown' && !htmlBlock) {
       if (content[i] === '[' && !escaped(i)) {
-        labels.push(content[i - 1] === '!' && escaped(i - 1) ? -1 : i);
+        labels.push(i);
       } else if (content[i] === ']' && !escaped(i)) {
         const label = labels.pop();
-        if (label !== undefined && label >= 0 && content[i + 1] === '(') {
+        if (label !== undefined && content[i + 1] === '(') {
           if (label < lineStart) throw new Error('无法换算相对地址，不支持跨行链接标签');
           const dest = destination(i + 2, false);
           const end = dest ? tailEnd(dest.after, false) : -1;

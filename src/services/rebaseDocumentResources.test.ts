@@ -38,10 +38,10 @@ describe('rebaseDocumentResources', () => {
 
   it('保护代码、转义的字面语法、普通文本和链接标题，避免跨界匹配', () => {
     const input = [
-      '普通文本 src="./x.png" 和 \\![字面](./literal.png)',
+      '普通文本 src="./x.png" 和 \\!\\[字面](./literal.png)',
       '`![代码](./code.png)` 与 ``[链接](./code2)``',
       '``多行\n![代码](./multiline)\n多行``',
-      '    ![缩进代码](./indent.png)',
+      '', '    ![缩进代码](./indent.png)',
       '>     ![引用中的缩进代码](./quote-indent.png)',
       '-     ![列表中的缩进代码](./list-indent.png)',
       '```markdown', '![围栏](./fence.png)', '```',
@@ -141,6 +141,47 @@ describe('rebaseDocumentResources', () => {
     const line = '![证据](./a.png) ';
     expect(md(unmatched + '\n\n' + line.repeat(2000)))
       .toBe(unmatched + '\n\n' + line.replace('./a.png', prefix + './a.png').repeat(2000));
+  });
+
+  it('识别普通段落、列表和引用的图片续行，保留同一列表内的真正缩进代码及围栏', () => {
+    const input = [
+      '段落\n    ![实图](./real.png)',
+      '- 证据\n    ![实图](./real.png)',
+      '- 证据\n\n    ![实图](./real.png)',
+      '1. 清单\n    [证物](./real.png)',
+      '> 1. 清单\n>     ![实图](./real.png)',
+      '- 证据\n\n    <img src="./real.png">',
+      '- 证据\n\n    [图]: ./real.png',
+      '- 证据\n\n      ![代码](./code.png)',
+      '- 证据\n\n    ~~~\n    ![代码](./code.png)\n    ~~~',
+      '另起段落', '    ![代码](./code.png)',
+    ].join('\n\n');
+    expect(md(input)).toBe(input.replaceAll('./real.png', prefix + './real.png'));
+    // Lute 将转义的感叹号后面的方括号仍视为普通链接。
+    expect(md('\\![链接](./doc.pdf)')).toBe('\\![链接](' + prefix + './doc.pdf)');
+  });
+
+  it('只换算 CSS 中真实的本地资源，保留引号、注释、普通字符串、绝对地址和内嵌图', () => {
+    const text = [
+      '<div style="background: url( ./cover.png )">证据</div>',
+      '<span STYLE=\'background:url("./照片 1.png")\'>图</span>',
+      '<style>',
+      '@import "./theme.css"; /* url(./注释.png) */',
+      '.a {background: url(\'./bg(1).png?q=1#part\'), URL(./icon.svg); content: "url(./字面.png)"}',
+      '.b {background: url(data:image/png;base64,AAAA),url(//example.test/a.png),url(#clip),url(/a.png)}',
+      '</style>',
+      '<!-- <style>.a {background:url(./注释.png)}</style> -->',
+      '<pre><span style="background: url(./代码.png)">示例</span></pre>',
+    ].join('\n');
+    const expected = text.replace(/\.\/(?=cover|照片|theme|bg|icon)/g, prefix + './');
+    expect(rebaseDocumentResources(text, from, to, 'html')).toBe(expected);
+    expect(md(text)).toBe(expected);
+  });
+
+  it('无法判定的 CSS 地址不能静默另存到错误目录', () => {
+    expect(() => md('<div style="background:url(./a.png">')).toThrow(/CSS/);
+    expect(() => md('<style>.a{background:url(./a\\ b.png)}</style>')).toThrow(/CSS/);
+    expect(() => md('<div style="background:url(&quot;./a.png&quot;)">')).toThrow(/CSS/);
   });
 
   it('无法安全表示的跨盘、不同共享根、非绝对路径以及 HTML base 抛错', () => {
