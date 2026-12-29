@@ -1161,6 +1161,30 @@ html[data-runtime='tauri'][data-platform='macos'] .app-toolbar {
   font-size: 11px;
 }
 
+.main-content .pane-error,
+.html-table-viewer-overlay .pane-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  overflow: auto;
+  text-align: center;
+  font-size: 13px;
+  color: var(--fg);
+}
+
+.pane-error p { margin: 0; }
+.pane-error.html-table-viewer-dialog { width: min(360px, 100%); }
+.pane-error > .pane-error-actions {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* ===== Markdown Preview Mode ===== */
 
 /* ===== WYSIWYG Editor Pane ===== */

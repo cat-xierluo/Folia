@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useSettings } from '../hooks/useSettings';
 import { translate } from '../services/i18n';
+import { isMacPlatform } from '../services/shortcutLabels';
 import type { RecentFileEntry } from '../types/session';
 
 /** 折叠模式下默认显示的最近文件条数。超出部分通过「显示全部」按钮展开。
@@ -47,7 +48,13 @@ export function RecentFilesPage({
         <h1 className="recent-page-title">Folia</h1>
         <div className="recent-page-actions">
           <button type="button" className="recent-page-primary" onClick={onOpenFile}>{t('recentOpenFileLabel')}</button>
-          <button type="button" className="recent-page-secondary" onClick={onNew}>{t('recentNewLabel')}</button>
+          <button
+            type="button"
+            className="recent-page-secondary"
+            title={translate(settings.locale, 'recentNewTitle', { shortcut: isMacPlatform() ? 'Cmd+N' : 'Ctrl+N' })}
+            aria-keyshortcuts="Meta+N Control+N"
+            onClick={onNew}
+          >{t('recentNewLabel')}</button>
         </div>
         {recentFiles.length > 0 ? (
           <>

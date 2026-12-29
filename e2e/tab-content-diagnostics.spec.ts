@@ -25,18 +25,15 @@ test('#179: cold editor initialization and rapid tab switches keep synthetic Mar
     await page.locator('.tabbar-tab').nth(index).click();
     await expect(editor).toContainText(`Only document ${index === 0 ? 'A' : 'B'}.`);
   }
-  // 连续程序性写入会累计抑制窗口；异步读取由 expect.poll 等待实际状态。
-  await expect.poll(() => page.evaluate(async () => {
-    const resource = performance.getEntriesByType('resource').find((entry) => entry.name.includes('/services/dirtySuppression.ts'));
-    if (!resource) return true;
-    const { isSuppressed } = await import(resource.name);
-    return isSuppressed();
-  })).toBe(false);
+  // 生产包没有可单独导入的 dirtySuppression.ts。切换本身应保持干净，
+  // 而用户随即输入的内容应生效，无需先等待程序性写入的抑制窗口结束。
+  await expect(page.locator('.tabbar-tab [data-dirty]')).toHaveCount(0);
   await editor.click();
   await page.keyboard.press('ControlOrMeta+End');
   await page.keyboard.type(' Typed in B.');
   await expect(editor).toContainText('Typed in B.');
   await expect(page.locator('.tabbar-tab--active [data-dirty]')).toHaveCount(1);
+  await expect(page.locator('.tabbar-tab').first().locator('[data-dirty]')).toHaveCount(0);
   // dirty 可能早于尾字符的 Vditor input 防抖提交；等完整合成内容进入会话再切走。
   await expect.poll(() => page.evaluate(() => {
     const state = JSON.parse(localStorage.getItem('folia.session.v1') ?? '{}');
