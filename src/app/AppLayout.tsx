@@ -1289,6 +1289,13 @@ export function AppLayout() {
         }
         guardTabs(conflicts);
       } catch (error) {
+        // Keep the old text, but surface an explicit conflict when the current
+        // encoding cannot represent the new disk bytes. A subsequent edit
+        // must not silently save over those undecodable contents.
+        if (error instanceof Error && error.name === 'InvalidDocumentEncodingError'
+          && !disposed && externalVersions.current.get(path) === version) {
+          guardTabs(matchingTabs(path).filter((tab) => ids.includes(tab.id)));
+        }
         console.warn('[Folia] 自动重新加载失败:', error);
       } finally {
         reading.delete(path);
