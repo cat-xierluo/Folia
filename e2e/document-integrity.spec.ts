@@ -716,7 +716,10 @@ test('窗口交接恢复副本沿用原目录预览图片，异目录保存后 W
 });
 
 test('窗口交接恢复副本异目录另存后，重开仍可读取列表续行的图片和样式中的相对地址', async ({ page }) => {
+  const formula = '$[x](./a)$';
   const text = [
+    formula,
+    '',
     '- 证据',
     '    ![证物](./原稿.assets/pic.png)',
     '',
@@ -727,7 +730,7 @@ test('窗口交接恢复副本异目录另存后，重开仍可读取列表续�
   await page.getByRole('button', { name: '打开备份副本' }).click();
   await expect(page.locator('.cm-content')).toContainText('证物');
   await page.keyboard.press('Control+s');
-  const saved = text.replaceAll('./', 'case/./');
+  const saved = formula + text.slice(formula.length).replaceAll('./', 'case/./');
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe(saved);
   // 模拟从磁盘重新打开，确保测试不依赖内存中的旧路径或已缓存的图片。
   await page.evaluate(() => {
@@ -750,6 +753,7 @@ test('窗口交接恢复副本异目录另存后，重开仍可读取列表续�
   const image = page.locator('.vditor-ir .vditor-reset li img').first();
   await expect(image).toHaveAttribute('src', /^data:image\/png/);
   await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBe(1);
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
 });
 
 test('窗口交接未被接收时恢复源标签并拒绝迟到的旧请求', async ({ page, context }) => {

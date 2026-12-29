@@ -227,7 +227,7 @@ async function commitDocument(file: OpenedFile, path: string, prepare?: PrepareC
     let source = file.content;
     if (!file.path && file.resourceBasePath) {
       const { rebaseDocumentResources } = await import('./rebaseDocumentResources');
-      source = rebaseDocumentResources(source, file.resourceBasePath, path, file.fileType);
+      source = await rebaseDocumentResources(source, file.resourceBasePath, path, file.fileType);
     }
     const content = prepare ? await prepare(path, source) : source;
     if (content === null) return file;

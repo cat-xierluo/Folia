@@ -1476,8 +1476,12 @@ export function AppLayout() {
     if (!reloading) return;
     let cancelled = false;
     void import('../services/fileService')
-      .then(({ openPath }) => openPath(file.path, settings.defaultEncoding))
-      .then((opened) => { if (!cancelled) replaceFileIfUnchanged(activeTabId, file, opened); })
+      .then(async ({ openPath }) => {
+        // 切换标签或开发模式重新挂载时，旧任务可能仍在等待模块。已取消就不再读盘。
+        if (cancelled) return;
+        const opened = await openPath(file.path, settings.defaultEncoding);
+        if (!cancelled) replaceFileIfUnchanged(activeTabId, file, opened);
+      })
       .catch(() => { if (!cancelled) markPathInvalid(activeTabId); });
     return () => { cancelled = true; };
   }, [reloading, activeTabId, file, settings.defaultEncoding, replaceFileIfUnchanged, markPathInvalid]);

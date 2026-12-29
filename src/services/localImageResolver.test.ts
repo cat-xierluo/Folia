@@ -72,7 +72,7 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     const saved = '/case/副本/结果.html';
     const html = '<div style="background:url(./cover.png)">图一</div><style>.a {background:url(./bg.png)}</style>';
     const container = document.createElement('div');
-    container.innerHTML = rebaseDocumentResources(html, original, saved, 'html');
+    container.innerHTML = await rebaseDocumentResources(html, original, saved, 'html');
     await resolveLocalImages(container, saved);
     expect(invokedPaths.slice().sort()).toEqual(['/case/附件/bg.png', '/case/附件/cover.png']);
     expect(container.querySelector('div')?.getAttribute('style')).toContain('data:image/png');

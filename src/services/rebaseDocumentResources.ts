@@ -78,7 +78,49 @@ function hasPathEntity(url: string): boolean {
   return false;
 }
 
-type Edit = { start: number; end: number; value: string };
+// 只在地址起点插入目录，不重新拼写用户的链接或正文。
+function insertPrefixes(content: string, starts: number[], prefix: (index: number) => string): string {
+  const parts: string[] = [];
+  let last = 0;
+  for (const [index, start] of starts.entries()) {
+    parts.push(content.slice(last, start), prefix(index));
+    last = start;
+  }
+  parts.push(content.slice(last));
+  return parts.join('');
+}
+
+type LuteNode = { Type: string; Data?: string; Children?: LuteNode[] };
+
+// 公式和 YAML 是 Lute 的扩展。相同的地址可能既是公式正文又是真实链接，
+// 在仅供解析的副本中按位置编号，只有出现在链接目标或 HTML 节点的编号才允许换算。
+async function confirmedAddresses(content: string, starts: number[]): Promise<number[]> {
+  const runtime = globalThis as unknown as { Lute?: { New(): { RenderJSON(text: string): string } } };
+  if (!runtime.Lute) {
+    // 源码模式可能还没打开过 Vditor。复用应用内置资源和脚本加载器，不渲染用户文档。
+    const { default: Vditor } = await import('vditor');
+    await Vditor.md2html('', { cdn: '/vditor', mode: 'light' });
+  }
+  if (!runtime.Lute) throw new Error('无法核实公式中的链接，请在原目录另存');
+  const nonce = globalThis.crypto?.randomUUID?.().replaceAll('-', '') ?? Date.now().toString(36);
+  const marker = 'foliaref' + nonce + 'x';
+  if (content.toLowerCase().includes(marker)) throw new Error('链接标识与正文重复，请重试另存');
+  const probe = insertPrefixes(content, starts, (index) => marker + index + 'z');
+  const root: LuteNode = JSON.parse(runtime.Lute.New().RenderJSON(probe));
+  if (root.Type !== 'NodeDocument') throw new Error('无法核实文档中的链接，请在原目录另存');
+  const pattern = new RegExp(marker + '(\\d+)z', 'gi');
+  const confirmed = new Set<number>();
+  const destinations = new Set(['NodeLinkDest', 'NodeHTMLBlock', 'NodeInlineHTML']);
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.Data && destinations.has(node.Type)) {
+      for (const match of node.Data.matchAll(pattern)) confirmed.add(Number(match[1]));
+    }
+    if (node.Children) for (const child of node.Children) stack.push(child);
+  }
+  return starts.filter((_, index) => confirmed.has(index));
+}
 
 // 使用源码编辑器已有的 Markdown 语法树区分列表续行、引用和真正的代码。
 // 只取原文位置，不重新序列化 Markdown，以免改动复杂表格、转义或换行。
@@ -155,13 +197,13 @@ function visitCssUrls(css: string, visit: (start: number, end: number) => void) 
 }
 
 /** 只给可识别的相对链接和静态媒体属性加目录前缀，保留原转义、查询、片段和书写格式。 */
-export function rebaseDocumentResources(
+export async function rebaseDocumentResources(
   content: string, fromPath: string, toPath: string, fileType: 'markdown' | 'html' | 'docx',
-): string {
+): Promise<string> {
   if (!content || fileType === 'docx' || (!content.includes('<') && !content.includes('['))) return content;
   const prefix = relativeDirectory(fromPath, toPath);
   if (prefix === '') return content;
-  const edits: Edit[] = [];
+  let starts: number[] = [];
   const rebase = (start: number, end: number, markdown = false) => {
     const value = content.slice(start, end);
     const interpreted = markdown ? value.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, '$1') : value;
@@ -169,9 +211,7 @@ export function rebaseDocumentResources(
     if (markdown && hasPathEntity(value)) {
       throw new Error('无法换算相对地址，Markdown 地址含转义实体');
     }
-    // 只有需要换算相对地址时才要求同一磁盘。纯文本及绝对链接可以跨盘保存。
-    if (prefix === null) throw new Error('资源和副本不在同一磁盘或共享根目录，请在原目录另存');
-    edits.push({ start, end, value: `${prefix}/${value}` });
+    starts.push(start);
   };
   const escaped = (index: number) => {
     let count = 0;
@@ -383,13 +423,11 @@ export function rebaseDocumentResources(
     }
     i++;
   }
-  if (!edits.length) return content;
-  const parts: string[] = [];
-  let last = 0;
-  for (const edit of edits) {
-    parts.push(content.slice(last, edit.start), edit.value);
-    last = edit.end;
+  if (starts.length && fileType === 'markdown' && (content.includes('$') || /^\uFEFF?\s*---/.test(content))) {
+    starts = await confirmedAddresses(content, starts);
   }
-  parts.push(content.slice(last));
-  return parts.join('');
+  if (!starts.length) return content;
+  // 只有真实相对地址需要同一磁盘，纯文本和公式可以跨盘保存。
+  if (prefix === null) throw new Error('资源和副本不在同一磁盘或共享根目录，请在原目录另存');
+  return insertPrefixes(content, starts, () => prefix + '/');
 }
