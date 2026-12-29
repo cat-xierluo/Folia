@@ -82,6 +82,12 @@
 - **发行边界：** GitHub 用量 API 返回 HTTP 404 并提示缺少 `user` scope，本轮不扩权；Actions/月度 macOS 额度为 UNKNOWN。新版本尚无三平台签名产物，未验安装/重启/恢复全链路；Windows 实机与 GitHub 登录后网页点击提交仍 NOT_VERIFIED。未把维护者 API/本机 Agent 测试说成应用内自动提交。
 - **失败回执：** 定版 PR #224 最终 head `49d69f45e6f681dde2f5fffc4e65ae5c34f796ca` 的 CI run `40892323648` 三项全绿，2026-10-29 22:35:50（北京时间）squash 合入 `main` 的 `6634ecff3f41b47e5ea97a9276e3ad4feb4a7ac5`。annotated tag `v0.8.7` 指向该提交并已推送；release run `40893161094` 的 Windows job `123515062531` 在 `Verify release candidate` 失败，日志确认实际 shell 为 PowerShell、`set -euo pipefail` 报参数错误。因 Windows 已失败且 publish 依赖全矩阵，主动取消两个 macOS job；最终 run `cancelled`，Draft Release 未创建。tag 保持公开且不移动，由 v0.8.8 恢复。
 
+### 原生文档与媒体实际读取限额（2026-12-29 安全审计）
+
+- **依据与范围：** 同步文件在 stat 后仍可能增长。已有原生读取命令的限额只检查 metadata，随后读取全部字节；保留路径和类型守卫、现有 10/20 MiB 限额，不扩大授权。实际文件句柄再次核对类型与长度，并通过有限 Reader 读取最多 limit+1；超限按原错误语义拒绝，不返回截断成功。非空短读、云占位空读和 watcher 补重读语义不改。
+- [x] 普通合成 Reader 验证空值、恰好上限、仅消费一个探测字节、普通读取错误；普通文件在预检查后增长、演示资源恰好 20 MiB 与超限 1 字节的真实 IPC 命令级回归；Rust 108/108 与 locked cargo check 通过。前端 Vitest 86 文件 / 1114 项、严格 lint、typecheck、生产 build（最大 JS chunk 372.77 kB）通过。
+- **验收：** 浏览器布局、媒体、预览和资源错误工作流 E2E 共 75/75 通过（已有 Chromium 1255；临时配置不入仓）。联合 #241 候选 Rust 109/109 与 locked cargo check 通过。基于 #237 的路径校验前置，不依赖 #241 的旧 asset 协议候选、不扩大用户目录权限；#237 合并后需 retarget main 触发完整 CI。未实测 Windows 或真实同步卷的并发增长，不宣称消除所有竞态或总内存封顶。
+
 ### #219 后续：反馈与关于页的回退版本同步（2026-10-29）
 
 - **来源与范围：** 用户同意修复实测发现的旧回退版本并创建 PR。浏览器预览和 Tauri 版本 API 失败时仍显示硬编码 `0.3.7`，当前清单版本为 `0.8.6`；正常原生版本 API 已在上一轮实测显示 `0.8.6`，不更改该优先级。不涉及内置 Agent 启动、提交凭据、发布或新建测试 issue。
