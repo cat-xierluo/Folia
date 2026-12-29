@@ -408,9 +408,29 @@ describe('sessionStore.saveSession', () => {
       }],
     }));
     const session = loadSession();
-    expect(session.tabs).toEqual([intact]);
+    expect(session.tabs).toEqual([{ ...intact, autoSaveGuard: 'conflict' }]);
     expect(saveSession(session)).toBe(true);
-    expect(loadSession().tabs).toEqual([intact]);
+    expect(loadSession().tabs).toEqual(session.tabs);
+  });
+
+  it('未处理的冲突即使撤销到干净状态，也不能在持久化时丢掉原文和保护', () => {
+    const tab = makeTab('conflict', '原'.repeat(270 * 1024));
+    tab.autoSaveGuard = 'dismissed';
+    expect(saveSession({ ...emptySession(), tabs: [tab], activeTabId: tab.id })).toBe(true);
+    const restored = loadSession().tabs[0];
+    expect(restored.file.content.length).toBe(tab.file.content.length);
+    expect(restored.draftPersisted).toBe(true);
+    expect(restored.autoSaveGuard).toBe('dismissed');
+  });
+
+  it('仅需首次写入前核对的干净大文件仍可从磁盘重建', () => {
+    const tab = makeTab('clean', '大'.repeat(270 * 1024));
+    tab.autoSaveGuard = 'verify';
+    expect(saveSession({ ...emptySession(), tabs: [tab], activeTabId: tab.id })).toBe(true);
+    const restored = loadSession().tabs[0];
+    expect(restored.draftPersisted).toBe(false);
+    expect(restored.file.content).toBe('');
+    expect(restored.file.path).toBe(tab.file.path);
   });
 
   it('老版本剥离了 DOCX 预览但未标记降级，恢复时仍须重读', () => {

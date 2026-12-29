@@ -195,6 +195,31 @@ describe('wechatPreviewService', () => {
     expect(svg.querySelectorAll('animateTransform')).toHaveLength(1);
   });
 
+  it('preserves local SMIL targets and rejects unsafe references on all export surfaces', () => {
+    const result = createHtmlExportResult('', `
+      <svg xmlns:xlink="http://www.w3.org/1999/xlink">
+        <g id="parent">
+          <set id="legacy" attributeName="opacity" to="0" xlink:href="#destination"/>
+          <set id="both" attributeName="opacity" to="0" href="#preferred" xlink:href="#destination"/>
+          <set id="unsafe" attributeName="opacity" to="0" href="#preferred" xlink:href="https://example.invalid/x.svg#x"/>
+          <set id="unsafe2" attributeName="opacity" to="0" xlink:href="javascript:alert(1)"/>
+          <set id="unsafe3" attributeName="opacity" to="0" href="https://example.invalid/x.svg#x" xlink:href="#destination"/>
+          <set id="unsafe4" attributeName="opacity" to="0" xlink:href="#"/>
+          <set id="unsafe5" attributeName="opacity" to="0" xlink:href="/other.svg#destination"/>
+        </g><rect id="destination"/><rect id="preferred"/>
+      </svg>`);
+    for (const html of [result.previewHtml, result.clipboardHtml, createHtmlExportDocument(result.previewHtml)]) {
+      const doc = getDocumentBody(html);
+      expect(queryRequired(doc, '#legacy').getAttribute('href')).toBe('#destination');
+      expect(queryRequired(doc, '#both').getAttribute('href')).toBe('#preferred');
+      expect(doc.querySelector('#unsafe')).toBeNull();
+      expect(doc.querySelector('#unsafe2')).toBeNull();
+      expect(doc.querySelector('#unsafe3')).toBeNull();
+      expect(doc.querySelector('#unsafe4')).toBeNull();
+      expect(doc.querySelector('#unsafe5')).toBeNull();
+    }
+  });
+
   it('preserves keyPoints through preview, clipboard and standalone HTML export', () => {
     const result = createHtmlExportResult('', `
       <svg viewBox="0 0 120 60">

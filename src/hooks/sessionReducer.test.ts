@@ -107,7 +107,11 @@ describe('bootstrapSessionForWindow', () => {
 
     const result = bootstrapSessionForWindow(loaded, 'main', [], false);
 
-    expect(result.tabs).toEqual([dirty, deletedContent, untitled]);
+    expect(result.tabs).toEqual([
+      { ...dirty, autoSaveGuard: 'verify' },
+      { ...deletedContent, autoSaveGuard: 'verify' },
+      untitled,
+    ]);
     expect(result.activeTabId).toBe(dirty.id);
     expect(result.recentFiles).toEqual(recentFiles);
     expect(JSON.stringify(loaded)).toBe(snapshot);
@@ -123,11 +127,84 @@ describe('bootstrapSessionForWindow', () => {
     expect(result.activeTabId).toBe(result.tabs[0].id);
   });
 
+  it('冲突提示被忽略也不能放开自动保存，移交、回收和失败回滚后再次提示', () => {
+    const tab = makeTabFromFile(file('原稿.md', '未保存', true));
+    const initial = stateWith([tab]);
+    const event = { type: 'setExternalChange' as const, id: tab.id, path: tab.file.path };
+    const conflict = sessionReducer(initial, { ...event, status: 'conflict' });
+    const dismissed = sessionReducer(conflict, { ...event, status: 'dismissed' });
+    const hidden = dismissed.tabs[0];
+    expect(hidden.autoSaveGuard).toBe('dismissed');
+    const after = [
+      bootstrapSessionForWindow(dismissed, 'main', []),
+      bootstrapSessionForWindow(dismissed, 'tab-window-test', [tab.id]),
+      sessionReducer(stateWith([]), { type: 'receiveTab', tab: hidden }),
+      sessionReducer(stateWith([]), { type: 'restoreTransfer', tab: hidden, index: 0, active: true }),
+      sessionReducer(stateWith([]), {
+        type: 'windowClosed', remainingTabIds: [tab.id], tabsById: { [tab.id]: hidden },
+      }),
+    ];
+    for (const state of after) expect(state.tabs).toEqual(conflict.tabs);
+    expect(hidden.autoSaveGuard).toBe('dismissed');
+  });
+
+  it('旧路径通知、过期保存结果不能更改现有冲突，成功另存后解除保护', () => {
+    const tab = makeTabFromFile(file('原稿.md', '修改', true));
+    const { id } = tab;
+    const notice = { type: 'setExternalChange' as const, id, path: tab.file.path, status: 'conflict' as const };
+    const state = sessionReducer(stateWith([tab]), notice);
+    const saved = { type: 'replaceFileIfUnchanged' as const, id, file: file('另存.md', '修改') };
+    expect(sessionReducer(state, { ...saved, expected: { ...tab.file } })).toBe(state);
+    const next = sessionReducer(state, { ...saved, expected: tab.file });
+    expect(next.tabs[0].autoSaveGuard).toBeUndefined();
+    expect(sessionReducer(next, notice)).toBe(next);
+  });
+
+  it.each(['conflict', 'dismissed'] as const)('同 ID 回收时把 %s 带给旧标签，关闭重开偏好也保留干净冲突', (autoSaveGuard) => {
+    const original = makeTabFromFile(file('冲突.md', '相同内容', true));
+    const cached = { ...original, autoSaveGuard };
+    const recovered = sessionReducer(stateWith([original]), {
+      type: 'windowClosed', remainingTabIds: [original.id], tabsById: { [original.id]: cached },
+    });
+    expect(recovered.tabs).toEqual([{ ...original, autoSaveGuard: 'conflict' }]);
+    expect(original.autoSaveGuard).toBeUndefined();
+    const clean = { ...cached, file: { ...cached.file, dirty: false } };
+    expect(bootstrapSessionForWindow(stateWith([clean]), 'main', [], false).tabs)
+      .toEqual([{ ...clean, autoSaveGuard: 'conflict' }]);
+  });
+
+  it('干净文本标签在移交间隙也可能错过修改，首次写盘需要核对', () => {
+    const tab = makeTabFromFile(file('干净.md', '移交前'));
+    const empty = stateWith([]);
+    const results = [
+      bootstrapSessionForWindow(stateWith([tab])),
+      bootstrapSessionForWindow(stateWith([tab]), 'tab-window-detached', [tab.id]),
+      sessionReducer(empty, { type: 'receiveTab', tab }),
+      sessionReducer(empty, { type: 'restoreTransfer', tab, index: 0, active: true }),
+      sessionReducer(empty, { type: 'windowClosed', remainingTabIds: [tab.id], tabsById: { [tab.id]: tab } }),
+    ];
+    for (const result of results) expect(result.tabs).toEqual([{ ...tab, autoSaveGuard: 'verify' }]);
+    expect(tab.autoSaveGuard).toBeUndefined();
+  });
+
+  it('接收冲突后，其他同路径标签首次自动保存也要核对，不影响无关标签', () => {
+    const original = makeTabFromFile(file('同名.md', '目标窗口的编辑', true));
+    const unrelated = makeTabFromFile(file('其他.md', '另一个文件', true));
+    const incoming = { ...makeTabFromFile(file('同名.md', '来自另一窗口', true)), autoSaveGuard: 'conflict' as const };
+    const state = stateWith([original, unrelated]);
+    for (const result of [
+      sessionReducer(state, { type: 'receiveTab', tab: incoming }),
+      sessionReducer(state, { type: 'windowClosed', remainingTabIds: [incoming.id], tabsById: { [incoming.id]: incoming } }),
+    ]) {
+      expect(result.tabs).toEqual([{ ...original, autoSaveGuard: 'verify' }, unrelated, incoming]);
+    }
+  });
+
   it('#202：关闭启动恢复不影响运行中的独立窗口显式接收已保存标签', () => {
     const main = makeTabFromFile(file('main.md', 'main'));
     const detached = makeTabFromFile(file('detached.md', 'detached'));
     const result = bootstrapSessionForWindow(stateWith([main, detached]), 'tab-window-202', [detached.id], false);
-    expect(result.tabs).toEqual([detached]);
+    expect(result.tabs).toEqual([{ ...detached, autoSaveGuard: 'verify' }]);
     expect(result.activeTabId).toBe(detached.id);
     expect(bootstrapSessionForWindow(stateWith([main, detached]), 'tab-window-202', [], false).tabs[0].isPlaceholder).toBe(true);
   });
@@ -139,7 +216,7 @@ describe('bootstrapSessionForWindow', () => {
 
     const result = bootstrapSessionForWindow(loaded, 'tab-window-abc', [t2.id]);
 
-    expect(result.tabs).toEqual([t2]);
+    expect(result.tabs).toEqual([{ ...t2, autoSaveGuard: 'verify' }]);
     expect(result.activeTabId).toBe(t2.id);
   });
 
@@ -150,7 +227,7 @@ describe('bootstrapSessionForWindow', () => {
 
     const result = bootstrapSessionForWindow(loaded, 'main', [t1.id]);
 
-    expect(result.tabs).toEqual([t1, t2]);
+    expect(result.tabs).toEqual([t1, t2].map((tab) => ({ ...tab, autoSaveGuard: 'verify' })));
     expect(result.activeTabId).toBe(t2.id);
   });
 
@@ -309,6 +386,24 @@ describe('sessionReducer.closeTab', () => {
 });
 
 describe('sessionReducer 批量关闭（closeOthers/closeToRight/closeAll）', () => {
+  it.each(['conflict', 'dismissed'] as const)('超过标签上限或批量关闭时保留干净的 %s 标签', (autoSaveGuard) => {
+    const protectedTab = { ...makeTabFromFile(file('需要裁决.md', '保留')), autoSaveGuard };
+    const other = makeTabFromFile(file('另一个.md'));
+    const rest = Array.from({ length: MAX_TABS - 2 }, (_, i) => makeTabFromFile(file(`其他${i}.md`)));
+    const full = stateWith([protectedTab, other, ...rest]);
+    const both = stateWith([other, protectedTab]);
+    for (const next of [
+      sessionReducer(full, { type: 'openInNewTab', file: file('新打开.md') }),
+      sessionReducer(full, { type: 'newBlankTab' }),
+      sessionReducer(both, { type: 'closeOthers', id: other.id }),
+      sessionReducer(both, { type: 'closeToRight', id: other.id }),
+      sessionReducer(both, { type: 'closeAll' }),
+    ]) {
+      expect(next.tabs).toContain(protectedTab);
+      expect(next.tabs.length).toBeLessThanOrEqual(MAX_TABS);
+    }
+  });
+
   it('closeOthers 保留目标与 dirty，关其他非 dirty', () => {
     const t1 = makeTabFromFile(file('a.md'));
     const t2 = makeTabFromFile(file('b.md', 'B', true));

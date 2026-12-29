@@ -1,7 +1,7 @@
 import type { OpenedFile } from '../types/document';
 import { createEmptyFile } from '../types/document';
 import type { SessionState, Tab, RecentFileEntry } from '../types/session';
-import { MAX_TABS, MAX_RECENT_FILES } from '../types/session';
+import { hasExternalConflict, MAX_TABS, MAX_RECENT_FILES } from '../types/session';
 
 /** 生成稳定唯一 tab id。优先 crypto.randomUUID，无则退化为时间戳+随机。 */
 export function newTabId(): string {
@@ -10,6 +10,41 @@ export function newTabId(): string {
 
 export function makeTabFromFile(file: OpenedFile, isPlaceholder = false): Tab {
   return { id: newTabId(), file, editorMode: 'wysiwyg', rightPanelMode: 'none', draftPersisted: true, isPlaceholder };
+}
+
+// 接管干净快照时也可能错过交接期间的修改。首次自动保存前核对磁盘，
+// 仅保留路径的标签则由激活时的重读恢复。新窗口再次提示已知冲突。
+function guardRestoredTab(tab: Tab): Tab {
+  if (!tab.file.path || tab.file.fileType === 'docx') return tab;
+  if (tab.autoSaveGuard === 'dismissed') return { ...tab, autoSaveGuard: 'conflict' };
+  if (tab.autoSaveGuard === 'conflict' || tab.autoSaveGuard === 'verify') return tab;
+  if (tab.draftPersisted || tab.file.dirty || tab.file.content) {
+    return { ...tab, autoSaveGuard: 'verify' };
+  }
+  return tab;
+}
+
+// 撤销到保存基线时 dirty 会变回 false，但原件可能已在外部被替换。
+export function needsRecovery(tab: Tab): boolean {
+  return tab.file.dirty || hasExternalConflict(tab) || (!tab.file.path && tab.file.content.length > 0);
+}
+
+// 两个窗口可能只有一方收到了磁盘通知。同 ID 的旧备份继承冲突，其他同路径
+// 标签可能已有较新的基线，先核对再决定能否自动写入。
+function protectReceivingTabs(current: Tab[], incoming: Tab[]): Tab[] {
+  const unresolved = incoming.filter((tab) => tab.file.path && hasExternalConflict(tab));
+  if (!unresolved.length) return current;
+  return current.map((tab) => {
+    if (tab.file.fileType === 'docx' || tab.autoSaveGuard === 'conflict') return tab;
+    if (unresolved.some((other) => other.id === tab.id && other.file.path === tab.file.path)) {
+      return { ...tab, autoSaveGuard: 'conflict' };
+    }
+    // 重复回收也换一份标签快照。旧核对可能仍在途，自动保存须为新通知重新调度。
+    if (tab.autoSaveGuard !== 'dismissed' && unresolved.some((other) => other.file.path === tab.file.path)) {
+      return { ...tab, autoSaveGuard: 'verify' };
+    }
+    return tab;
+  });
 }
 
 function detachedCopy(source: Tab, file: OpenedFile): Tab {
@@ -44,7 +79,9 @@ export function sessionForWindowClose(
     }
     if (discarded.get(tab.id) !== tab.file) return null;
     if (tab.file.path && !tab.pathInvalid) {
-      tabs.push({ ...tab, draftPersisted: false, file: { ...tab.file, content: '', lastSavedContent: '', dirty: false } });
+      const discardedTab = { ...tab, draftPersisted: false, file: { ...tab.file, content: '', lastSavedContent: '', dirty: false } };
+      delete discardedTab.autoSaveGuard;
+      tabs.push(discardedTab);
     }
   }
   const activeTabId = tabs.some((t) => t.id === state.activeTabId) ? state.activeTabId : tabs[0]?.id ?? '';
@@ -65,14 +102,12 @@ export function bootstrapSessionForWindow(
   if (windowLabel === 'main') {
     // 关闭恢复时仍保留未保存内容，不能因下一次 debounce 持久化而丢掉草稿。
     // 无路径但有内容的旧会话也保留，即便旧数据未正确标 dirty。
-    const tabs = reopenLastFile ? loaded.tabs : loaded.tabs.filter(
-      (tab) => tab.file.dirty || (!tab.file.path && tab.file.content.length > 0),
-    );
-    return bootstrapSession({ ...loaded, tabs });
+    const tabs = reopenLastFile ? loaded.tabs : loaded.tabs.filter(needsRecovery);
+    return bootstrapSession({ ...loaded, tabs: tabs.map(guardRestoredTab) });
   }
 
   const wanted = new Set(initialTabIds);
-  const tabs = loaded.tabs.filter((tab) => wanted.has(tab.id));
+  const tabs = loaded.tabs.filter((tab) => wanted.has(tab.id)).map(guardRestoredTab);
   if (tabs.length === 0) {
     return bootstrapSession({ ...loaded, tabs: [], activeTabId: '' });
   }
@@ -98,6 +133,7 @@ export type SessionAction =
   | { type: 'removeRecentFile'; path: string }
   | { type: 'clearRecentFiles' }
   | { type: 'markPathInvalid'; id: string }
+  | { type: 'setExternalChange'; id: string; path: string; status: NonNullable<Tab['autoSaveGuard']> }
   // ISS-164 tear-off tab 多窗口支持（DEC-102）：
   // - `removeTabById` 强制移除（tear-off / merge-back 后调用）。
   // - `receiveTab` 把其他窗口移交过来的 tab 加回本地；merge-back 的目标窗口使用。
@@ -120,9 +156,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       let tabs = replaceActivePlaceholder
         ? state.tabs.map((t) => (t.id === state.activeTabId ? newTab : t))
         : [...state.tabs, newTab];
-      // LRU：超上限时优先关最旧的非 dirty、非新打开标签（dirty 与刚打开的保留）。
+      // 超上限时只淘汰可以重新打开的旧标签，保留未保存稿及未解决的冲突。
       while (tabs.length > MAX_TABS) {
-        const idx = tabs.findIndex((t) => t.id !== newTab.id && !t.file.dirty);
+        const idx = tabs.findIndex((t) => t.id !== newTab.id && !needsRecovery(t));
         if (idx === -1) break;
         tabs = tabs.filter((_, i) => i !== idx);
       }
@@ -136,7 +172,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       const placeholder = makeTabFromFile(createEmptyFile(), true);
       let tabs = [...state.tabs, placeholder];
       while (tabs.length > MAX_TABS) {
-        const idx = tabs.findIndex((t) => t.id !== placeholder.id && !t.file.dirty);
+        const idx = tabs.findIndex((t) => t.id !== placeholder.id && !needsRecovery(t));
         if (idx === -1) break;
         tabs = tabs.filter((_, i) => i !== idx);
       }
@@ -159,24 +195,22 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case 'closeOthers': {
       // 目标不存在时不变（防止菜单期间标签被删导致空 tabs + 幽灵 activeTabId，I-1）。
       if (!state.tabs.some((t) => t.id === action.id)) return state;
-      // 保留目标标签 + 所有 dirty，关其他非 dirty（批量操作保护未保存草稿）。
-      const tabs = state.tabs.filter((t) => t.id === action.id || t.file.dirty);
+      const tabs = state.tabs.filter((t) => t.id === action.id || needsRecovery(t));
       if (tabs.length === state.tabs.length) return state;
       return { ...state, tabs, activeTabId: action.id };
     }
     case 'closeToRight': {
       const idIndex = state.tabs.findIndex((t) => t.id === action.id);
       if (idIndex === -1) return state;
-      const tabs = state.tabs.filter((t, i) => i <= idIndex || t.file.dirty);
+      const tabs = state.tabs.filter((t, i) => i <= idIndex || needsRecovery(t));
       if (tabs.length === state.tabs.length) return state;
       return { ...state, tabs, activeTabId: action.id };
     }
     case 'closeAll': {
-      const dirtyTabs = state.tabs.filter((t) => t.file.dirty);
-      if (dirtyTabs.length > 0) {
-        // 保留 dirty 时，若当前 active 仍在 dirty 中则保持，否则切到首个 dirty（I-2）。
-        const keepActive = dirtyTabs.some((t) => t.id === state.activeTabId) ? state.activeTabId : dirtyTabs[0].id;
-        return { ...state, tabs: dirtyTabs, activeTabId: keepActive };
+      const kept = state.tabs.filter(needsRecovery);
+      if (kept.length > 0) {
+        const keepActive = kept.some((t) => t.id === state.activeTabId) ? state.activeTabId : kept[0].id;
+        return { ...state, tabs: kept, activeTabId: keepActive };
       }
       const placeholder = makeTabFromFile(createEmptyFile(), true);
       return { ...state, tabs: [placeholder], activeTabId: placeholder.id };
@@ -192,7 +226,17 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       // 读回空文件也已完成恢复。另存成功后新路径有效，不能沿用旧路径的失败标记。
       const restored = { ...target, file: action.file, draftPersisted: true };
       delete restored.pathInvalid;
+      // 仅在保存或重读的原快照仍匹配、确实采用结果时解除保护。
+      delete restored.autoSaveGuard;
       return { ...state, tabs: state.tabs.map((tab) => tab === target ? restored : tab) };
+    }
+    case 'setExternalChange': {
+      const target = state.tabs.find((tab) => tab.id === action.id && tab.file.path === action.path);
+      if (!target || target.autoSaveGuard === action.status) return state;
+      if (action.status === 'verify' && target.autoSaveGuard) return state;
+      if (action.status === 'dismissed' && target.autoSaveGuard !== 'conflict') return state;
+      return { ...state, tabs: state.tabs.map((tab) =>
+        tab === target ? { ...tab, autoSaveGuard: action.status } : tab) };
     }
     case 'updateActiveFile':
       return {
@@ -233,7 +277,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       // 只还原本次交接的标签，不回滚等待期间对其他标签的编辑。
       if (state.tabs.some((t) => t.id === action.tab.id)) return state;
       const tabs = state.tabs.filter((t) => t.id !== action.placeholderId || !t.isPlaceholder || t.file.dirty);
-      tabs.splice(action.index, 0, action.tab);
+      tabs.splice(action.index, 0, guardRestoredTab(action.tab));
       const activeTabId = action.active || !tabs.some((t) => t.id === state.activeTabId)
         ? action.tab.id : state.activeTabId;
       return { ...state, tabs, activeTabId };
@@ -258,28 +302,29 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case 'receiveTab': {
       // 收到其他窗口移交的 tab。已存在（id 碰撞）时直接 ignore，避免重复。
       if (state.tabs.some((t) => t.id === action.tab.id)) return state;
-      return { ...state, tabs: [...state.tabs, action.tab], activeTabId: action.tab.id };
+      const kept = protectReceivingTabs(state.tabs, [action.tab]);
+      return { ...state, tabs: [...kept, guardRestoredTab(action.tab)], activeTabId: action.tab.id };
     }
     case 'windowClosed': {
       // 收回独立窗口残余标签。异常退出发生在移交前后时，主窗口也可能留有同 ID 旧备份。
       if (action.remainingTabIds.length === 0) return state;
       const newTabs: Tab[] = [];
-      for (const id of action.remainingTabIds) {
-        const cached = action.tabsById[id];
-        if (!cached) continue;
-        const existing = state.tabs.find((t) => t.id === id);
+      const incoming = action.remainingTabIds.map((id) => action.tabsById[id]).filter(Boolean);
+      const kept = protectReceivingTabs(state.tabs, incoming);
+      for (const cached of incoming) {
+        const existing = state.tabs.find((t) => t.id === cached.id);
         if (!existing) {
-          newTabs.push(cached);
+          newTabs.push(guardRestoredTab(cached));
           continue;
         }
         const file = cached.file;
-        if (file.fileType === 'docx' || (!file.dirty && (file.path || !file.content))) continue;
+        if (file.fileType === 'docx' || !needsRecovery(cached)) continue;
         if (existing.file.content === file.content && existing.file.path === file.path) continue;
         // 两个版本没有可靠的先后顺序。保留原标签，另开无路径副本，避免自动写回同一路径。
         newTabs.push(detachedCopy(cached, file));
       }
-      if (newTabs.length === 0) return state;
-      return { ...state, tabs: [...state.tabs, ...newTabs], activeTabId: newTabs[0].id };
+      if (newTabs.length === 0 && kept === state.tabs) return state;
+      return { ...state, tabs: [...kept, ...newTabs], activeTabId: newTabs[0]?.id ?? state.activeTabId };
     }
     default:
       return state;

@@ -54,8 +54,17 @@ smilPurifier.addHook('uponSanitizeElement', (node) => {
     // 运动路径可引用同一 SVG 内的路径（含中文 ID）。两种 href 并存也必须全部指向本地。
     const refs = Array.from(element.attributes).filter((attr) => attr.localName.toLowerCase() === 'href');
     if (!refs.length || refs.some((attr) => !/^#[^#\s]+$/u.test(attr.value.trim()))) element.remove();
-  } else if (SMIL_TAG_NAMES.has(tag) && !isSafeSmilAnimation(element)) {
-    element.remove();
+  } else if (SMIL_TAG_NAMES.has(tag)) {
+    if (!isSafeSmilAnimation(element)) {
+      element.remove();
+      return;
+    }
+    // 导出白名单不保留 xlink:href；先将已验证的本地目标转为标准 href。
+    // 同时存在时 SVG 规定普通 href 优先，且两者都已通过安全检查。
+    const legacyRef = element.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+    if (legacyRef !== null && !element.hasAttribute('href')) {
+      element.setAttribute('href', legacyRef);
+    }
   }
 });
 
