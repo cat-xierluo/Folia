@@ -129,6 +129,16 @@ describe('htmlPresentationService', () => {
     expect(resolveLocalResourcePath('/Users/demo/docs/note.md', '/Users/demo/.ssh/id_rsa')).toBeUndefined();
   });
 
+  it('checks normalized absolute resource paths and keeps Windows drive roots intact', () => {
+    const base = '/Users/demo/docs/note.md';
+    expect(resolveLocalResourcePath(base, '/Users/demo/../../private/etc/file.png')).toBeUndefined();
+    expect(resolveLocalResourcePath(base, '/Users/demo/%2e%2e/%2e%2e/etc/file.png')).toBeUndefined();
+    expect(resolveLocalResourcePath(base, '/Users/demo/docs/../shared/file.png')).toBe('/Users/demo/docs/../shared/file.png');
+    const windowsBase = 'C:/Users/demo/docs/note.md';
+    expect(resolveLocalResourcePath(windowsBase, 'C:/Users/demo/../../Windows/file.png')).toBeUndefined();
+    expect(resolveLocalResourcePath(windowsBase, '../../../../shared/file.png')).toBe('C:/shared/file.png');
+  });
+
   // Cross-OS contract: when the resource URL is POSIX-style (no backslashes),
   // the resolved path uses POSIX separators, even if filePath is Windows-style.
   // Windows accepts both `\\` and `/` as separators, and downstream
