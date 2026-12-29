@@ -143,7 +143,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 | `feedbackService.ts` | 组装完整反馈 Markdown 与 GitHub 预填链接；诊断日志由独立反馈页在用户点击时采集快照，预填超限整段省略日志并返回状态，完整文件导出不截断；不直接提交或自动上传 |
 | `i18n.ts` | 轻量多语言字典，提供中文、英文、日文，第一阶段覆盖设置导航、关于页、顶部栏和 Word 预览核心文案 |
 | `licenseService.ts` | 额外槽位授权抽象层：本地内测码验证、本地授权缓存、未来在线激活、在线校验、撤销/停用均通过该层封装 |
-| `sanitizeService.ts` | 使用独立 DOMPurify 实例检查动画目标和值。主 IR 与 Word 预览中的 `mpath` 仅接受文档内片段引用，公众号 HTML 白名单不含该元素。DOCX 阅读预览使用基础 HTML 白名单 |
+| `sanitizeService.ts` | 使用独立 DOMPurify 实例检查动画目标和值。动画目标通过文档内引用检查后，仅在缺少 `href` 时从 `xlink:href` 补全，以便公众号预览、复制和导出保留目标。主 IR 与 Word 预览中的 `mpath` 仅接受文档内片段引用，公众号 HTML 白名单不含该元素。DOCX 阅读预览使用基础 HTML 白名单 |
 | `docxPreviewService.ts` | 按需加载 mammoth，将 docx 转换为已清洗 HTML |
 | `wordPreviewArtifactService.ts` | 按需加载 Vditor，将当前 Markdown 渲染为 Word 纸张预览使用的快速 HTML（DEC-119 / DEC-120 之后已迁移到 RenderCoordinator，本文件保留其作为对外稳定 API，内部实现走 coordinator） |
 | `renderCoordinator.ts` | DEC-120 富媒体统一渲染协调器：`createRenderCoordinator()` 工厂 + `renderMarkdownArtifact(source, options)` 契约；generation 单调递增，旧 generation 完成被丢弃；AbortSignal 让当前 generation resolve 为 aborted artifact；MutationObserver 等待 `.language-mermaid` SVG / `.language-math` KaTeX 终态而非依赖 `after()` / `data-render="1"`；5s 软超时返回 timeout diagnostics。统一接管 `wordPreviewArtifactService` / `WechatPreviewPane` / `WordPaperPreviewPane` 的静态 HTML 链路。Phase 0 / 1 红测试 4 vitest + 3 Playwright 全部转绿 |
@@ -237,15 +237,16 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 - **前端（`src/services/fileWatchService.ts`）**：
   - 暴露 `watchFile(path)` / `unwatchFile(path)` / `onWatchChanged(listener)` / `onWatchError(listener)`；事件 listener 懒加载 + 幂等；监听器抛错不打断后续分发。
   - 非 Tauri 运行时（浏览器 / 测试）下 `watchFile` / `unwatchFile` 直接 no-op，方便单测与浏览器模式降级。
-  - `AppLayout` 为所有已打开标签注册监听。收到修改事件后按原标签和文件快照回填。检测到外部修改且有未保存编辑时按标签记录冲突，暂停其自动保存，包括已进入准备阶段、尚未发起的文档写入。忽略仅收起提示。显式重载成功、手动保存成功或离开原路径后解除自动保存限制。
+  - `AppLayout` 按路径注册监听。启用外部自动刷新时，修改事件覆盖所有同路径标签。未保存的标签立即记录冲突，暂停自动保存，包括已进入准备阶段、尚未发起的文档写入。其余标签共用防抖后的读盘结果，逐个按标签 ID 和文件快照回填。重读期间出现的新编辑受同样的写回保护。
 - **依赖**：`notify = "6"`（实际解析到 6.1.1）。当前 v6 的 `Config` 不暴露 `follow_symlinks` 字段（v7 才加入），软链环卡死由各平台后端默认安全处理（macOS FSEvents / Linux inotify 自身不跟随）；黑名单 + 平台默认行为 + 跨平台单测共同构成防御链。
 
 ## 文档保存与会话恢复
 
+- `Tab.autoSaveGuard` 随标签移交、回收和持久化。`conflict` 暂停自动保存并提示用户，`dismissed` 仅收起提示，重新接管标签时再次提示。`verify` 表示草稿恢复后或外部重读尚未生效时，自动保存须在同路径写入队列内先核对磁盘与保存基线。读取失败、缺失旧基线或内容不符时保留本地编辑并提示用户处理。成功采用保存或重读结果后解除保护。
 - Vditor 的 `input` 回调有延迟。编辑器跟踪未上报的用户输入，失焦、保存、切换模式、关闭和页面离开前同步读取正文。程序性回填仍受写入代次和文档 ID 保护。
 - 两种编辑器均按标签 ID 挂载，旧文档的撤销栈和延迟回填不能进入另一标签。源码编辑器卸载时把历史暂存于当前窗口，切回时仅在标签、路径和正文都匹配时复用。关闭标签后释放，不写入会话。滚动位置按标签缓存在本窗口，恢复时等待连续两帧稳定，以覆盖 CodeMirror 实测行高后的滚动调整。
 - `AppLayout` 为手动保存、另存为、自动保存和关闭确认传入目标标签的文件快照。选择路径后，`fileService` 为相同路径串行执行准备和写入，其他路径可以并行。自动保存发现外部冲突会在提交前退出。写入返回时先接收其间的输入，仅在标签和编辑快照都匹配时替换正文。先前写入只改变保存基准时，排队中的下一次保存沿该次变更继续，用户编辑或外部重读会中断该关联。若原路径已经写入且期间仅正文变化，则保留最新编辑，以实际写入内容更新保存基准和修改标记。Word 导出也在读取正文前同步输入。
-- `sessionStore` 的单标签阈值为 262,144 个 UTF-16 码元，单份快照的 JSON 上限为 2,097,152 个码元。仅已保存、有路径且路径有效的文档可以省略正文。超出总量时优先缩减大标签，按各标签实际序列化长度差计算，无需逐个重写全部 JSON。浏览器配额不足时再尝试只保留可重读文件的路径与元数据。
+- `sessionStore` 的单标签阈值为 262,144 个 UTF-16 码元，单份快照的 JSON 上限为 2,097,152 个码元。仅已保存、路径有效且没有待处理写入保护的文本标签可以省略正文。超出总量时优先缩减大标签，按各标签实际序列化长度差计算，无需逐个重写全部 JSON。浏览器配额不足时再尝试只保留可重读文件的路径与元数据。
 - 无路径、未保存或路径无效的草稿优先保留。若这些数据仍超出总量，尽量复用同标签同路径的旧副本，同时更新其余标签并报告失败。状态栏提示出现时，最新草稿可能只在内存中。
 - DOCX 转换结果不写入快照，恢复时重新转换。被省略正文的标签以 `draftPersisted=false` 标记，重读前不能将空占位写回。重读失败标记路径无效，本次不循环重试。具有有效正文但原路径已失效的文档可另存。
 
@@ -436,6 +437,6 @@ failure 时自动上传 `test-results/` 与 `playwright-report/` 为 7 天 artif
 
 保存/重读回填 action `replaceFileIfUnchanged` 同时匹配原标签 ID 与原 `OpenedFile` 对象，晚返回不能更新当前其他标签，也不能覆盖已编辑、已关闭或被后续完成替换的快照。Vditor 初始化按文档 ID 隔离；旧实例输入和旧 source 帧回调被丢弃。此机制保护会话回填，不保证已经发出的并发磁盘写入顺序。
 
-手动重读另以一次性结果状态确认 reducer 已提交的文件对象，只有回填实际生效才清除外部修改提示。Vditor 各程序性写入的 RAF 带写入代次，避免旧回调解锁新写入；新 source 已等于当前值时主动释放旧守卫。保存日志将取消与完成分开，并避免首次保存的嵌套重复请求。
+手动重读也由 reducer 核对原文件快照，只有回填实际生效才清除外部修改提示。Vditor 各程序性写入的 RAF 带写入代次，避免旧回调解锁新写入；新 source 已等于当前值时主动释放旧守卫。保存日志将取消与完成分开，并避免首次保存的嵌套重复请求。
 
 WYSIWYG 组件以 tab ID 作为 React key，给不同标签独立宿主节点。即使 Vditor 自身等待 Lute 的旧回调在销毁后继续运行，也只能写入旧标签的脱离节点，不能覆盖当前标签宿主。
