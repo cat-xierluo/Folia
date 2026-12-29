@@ -32,7 +32,9 @@ describe('窗口关闭确认后的恢复内容', () => {
       expect(next.transferBackups).toEqual([]);
       expect(next.tabs).toHaveLength(1);
       expect(next.tabs[0].id).not.toBe(backup.id);
-      expect(next.tabs[0].file).toMatchObject({ path: '', name: '移交 (2).md', dirty: true, content: '完整正文' });
+      expect(next.tabs[0].file).toMatchObject({
+        path: '', resourceBasePath: backup.file.path, name: '移交 (2).md', dirty: true, content: '完整正文',
+      });
       expect(sessionReducer(next, action)).toBe(next);
     }
   });

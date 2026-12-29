@@ -12,6 +12,14 @@ export function makeTabFromFile(file: OpenedFile, isPlaceholder = false): Tab {
   return { id: newTabId(), file, editorMode: 'wysiwyg', rightPanelMode: 'none', draftPersisted: true, isPlaceholder };
 }
 
+function detachedCopy(source: Tab, file: OpenedFile): Tab {
+  const copy = makeTabFromFile(file.fileType === 'docx' ? file : {
+    ...file, resourceBasePath: file.path || file.resourceBasePath, path: '', lastSavedContent: '',
+    dirty: true, name: file.name.replace(/(\.[^.]*)?$/, ' (2)$1'),
+  });
+  return { ...copy, editorMode: source.editorMode, rightPanelMode: source.rightPanelMode };
+}
+
 /** 启动引导：有持久化 tabs 则恢复（修正失效的 activeTabId），否则给一个空占位标签保证编辑器可用。 */
 export function bootstrapSession(loaded: SessionState): SessionState {
   if (loaded.tabs.length > 0) {
@@ -240,10 +248,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       const { backup, file } = action;
       if (!state.transferBackups?.includes(backup)) return state;
       // 只有用户主动打开备份时才恢复编辑。分配新标签，禁止保存回另一窗口的原路径。
-      const copy = makeTabFromFile(file.fileType === 'docx' ? file : {
-        ...file, path: '', lastSavedContent: '', dirty: true, name: file.name.replace(/(\.[^.]*)?$/, ' (2)$1'),
-      });
-      const tab = { ...copy, editorMode: backup.editorMode, rightPanelMode: backup.rightPanelMode };
+      const tab = detachedCopy(backup, file);
       const tabs = state.tabs.filter((t) => t.id !== state.activeTabId || !t.isPlaceholder || t.file.dirty);
       return {
         ...state, tabs: [...tabs, tab], activeTabId: tab.id,
@@ -271,9 +276,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         if (file.fileType === 'docx' || (!file.dirty && (file.path || !file.content))) continue;
         if (existing.file.content === file.content && existing.file.path === file.path) continue;
         // 两个版本没有可靠的先后顺序。保留原标签，另开无路径副本，避免自动写回同一路径。
-        const name = file.name.replace(/(\.[^.]*)?$/, ' (2)$1');
-        const copy = makeTabFromFile({ ...file, name, path: '', dirty: true, lastSavedContent: '' });
-        newTabs.push({ ...copy, editorMode: cached.editorMode, rightPanelMode: cached.rightPanelMode });
+        newTabs.push(detachedCopy(cached, file));
       }
       if (newTabs.length === 0) return state;
       return { ...state, tabs: [...state.tabs, ...newTabs], activeTabId: newTabs[0].id };

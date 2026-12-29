@@ -180,7 +180,7 @@ async function readPath(path: string, encoding: DefaultEncoding): Promise<Opened
 }
 
 // 先选定最终路径，才能把内存图片写到对应目录。取消选择时不调用准备函数。
-type PrepareContent = (path: string) => Promise<string | null>;
+type PrepareContent = (path: string, source: string) => Promise<string | null>;
 
 // 同一窗口内，同一路径的准备与写入不能倒序完成。独立文档无需相互等待。
 const pendingWrites = new Map<string, Promise<void>>();
@@ -223,7 +223,13 @@ async function writeDocument(file: OpenedFile, path: string, prepare?: PrepareCo
 async function commitDocument(file: OpenedFile, path: string, prepare?: PrepareContent): Promise<OpenedFile> {
   const name = fileNameFromPath(path);
   try {
-    const content = prepare ? await prepare(path) : file.content;
+    // 先换算历史相对链接，再落盘新插入的图片。后者已经使用目标目录，不能再次换算。
+    let source = file.content;
+    if (!file.path && file.resourceBasePath) {
+      const { rebaseDocumentResources } = await import('./rebaseDocumentResources');
+      source = rebaseDocumentResources(source, file.resourceBasePath, path, file.fileType);
+    }
+    const content = prepare ? await prepare(path, source) : source;
     if (content === null) return file;
     if (isTauriRuntime()) {
       const { invoke } = await import('@tauri-apps/api/core');
@@ -231,7 +237,9 @@ async function commitDocument(file: OpenedFile, path: string, prepare?: PrepareC
     } else {
       await writeTextFile(path, content);
     }
-    return { ...file, path, name, content, dirty: false, lastSavedContent: content };
+    const saved = { ...file, path, name, content, dirty: false, lastSavedContent: content };
+    delete saved.resourceBasePath;
+    return saved;
   } catch (error) {
     await notifyDeniedPathIfApplicable(error, name);
     throw error;

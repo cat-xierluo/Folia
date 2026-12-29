@@ -230,6 +230,45 @@ describe('窗口移交回执', () => {
     expect(loadSession()).toEqual(next);
   });
 
+  it('只压缩正常标签，干净的移交备份必须保留原版本，超限时拒绝交接', () => {
+    const draft = makeTab('clean', '稿'.repeat(270000));
+    const next = { ...emptySession(), tabs: [makeTab('disk', draft.file.content)], transferBackups: [draft] };
+    expect(saveSession(next)).toBe(true);
+    expect(loadSession().tabs[0].draftPersisted).toBe(false);
+    expect(loadSession().transferBackups).toEqual([draft]);
+    const before = storedSnapshot('main');
+    const huge = makeTab('huge', 'x'.repeat(SESSION_PERSIST_MAX_BYTES + 1));
+    expect(saveSession({ ...next, transferBackups: [huge] })).toBe(false);
+    expect(storedSnapshot('main')).toBe(before);
+  });
+
+  it.each([true, false])('目标已接收时，回收窗口先转存成功凭据，转存失败保留原快照（失败=%s）', async (fail) => {
+    const label = 'tab-window-receipt';
+    const ticket = { id: 'handover', expiresAt: Date.now() + 4000 };
+    const doc = { ...emptySession(), tabs: [makeTab('original', '接收稿', true)], activeTabId: 'original' };
+    vi.useFakeTimers();
+    try {
+      const pending = awaitTransferReceipt(label, ticket, async () => {});
+      await acceptTabTransfer(ticket, () => saveSession(doc, label, { transferReceipt: ticket.id }));
+      const saved = storedSnapshot(label)!;
+      expect(saved).toContain('接收稿');
+      const set = vi.spyOn(localStorage, 'setItem');
+      try {
+        if (fail) set.mockImplementationOnce(() => { throw new DOMException('blocked', 'QuotaExceededError'); });
+        clearSession(label, saved);
+      } finally {
+        set.mockRestore();
+      }
+      expect(storedSnapshot(label)).toBe(fail ? saved : null);
+      expect(localStorage.getItem('folia.transfer.' + ticket.id)).toBe(fail ? 'claim' : 'ok');
+      await vi.advanceTimersByTimeAsync(4000);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(localStorage.getItem('folia.transfer.' + ticket.id)).toBeNull();
+  });
+
   it('只有接收快照落盘、窗口来不及回信时，源窗口也能识别正确的回执', async () => {
     const ticket = { id: 'interrupted', expiresAt: Date.now() + 1000 };
     const tab = makeTab('new', '完整副本', true);

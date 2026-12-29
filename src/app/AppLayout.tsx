@@ -666,10 +666,10 @@ export function AppLayout() {
     session.openTransferCopy(backup, content);
   };
 
-  const prepareContent = useCallback(async (snapshot: OpenedFile, path: string) => {
-    const { replacements, failures } = await persistPendingImageAssets(imageAssetStore, path, snapshot.content);
+  const prepareContent = useCallback(async (source: string, path: string) => {
+    const { replacements, failures } = await persistPendingImageAssets(imageAssetStore, path, source);
     if (failures.length > 0) throw new Error(t('imageSaveFailed', { count: failures.length }));
-    const content = replaceBlobUrlsWithRelativePaths(snapshot.content, replacements);
+    const content = replaceBlobUrlsWithRelativePaths(source, replacements);
     if (hasPendingManagedImage(content)) throw new Error(t('imageDraftMissing'));
     return content;
   }, [imageAssetStore, t]);
@@ -720,9 +720,9 @@ export function AppLayout() {
         const current = sessionTabsRef.current.find((tab) => tab.id === id)?.file;
         return current === snapshot || current === latestSaveRevision(snapshot);
       };
-      const updated = await write(snapshot, async (path) => {
+      const updated = await write(snapshot, async (path, source) => {
         if (!isCurrent()) return null;
-        const content = await prepareContent(snapshot, path);
+        const content = await prepareContent(source, path);
         return isCurrent() ? content : null;
       });
       if (updated === snapshot || !updated.path) return false;
@@ -1169,7 +1169,7 @@ export function AppLayout() {
 
   useEffect(() => {
     // 已恢复/主动打开过文档后，关闭最后一个标签不能再次触发旧单文件兜底。
-    if (session.tabs.some((t) => t.file.path || t.file.content)) {
+    if (session.transferBackup || session.tabs.some((t) => t.file.path || t.file.content)) {
       reopenAttempted.current = true;
       return;
     }
@@ -1198,7 +1198,7 @@ export function AppLayout() {
         window.cancelIdleCallback(idleId);
       }
     };
-  }, [file.path, handleOpenPath, restorePreviousSession, settings.reopenLastFile, systemOpenChecked, session.tabs]);
+  }, [file.path, handleOpenPath, restorePreviousSession, settings.reopenLastFile, systemOpenChecked, session.tabs, session.transferBackup]);
 
   useEffect(() => {
     // 防重入标志属于本次 effect 生命周期。用 state 会在请求刚发出时重跑
@@ -1504,9 +1504,9 @@ export function AppLayout() {
       const isCurrent = () => !cancelled && !hasExternalConflict()
         && sessionTabsRef.current.find((tab) => tab.id === activeTabId)?.file === file;
       void import('../services/fileService')
-        .then(({ saveFile }) => saveFile(file, async (path) => {
+        .then(({ saveFile }) => saveFile(file, async (path, source) => {
           if (!isCurrent()) return null;
-          const content = await prepareContent(file, path);
+          const content = await prepareContent(source, path);
           return isCurrent() ? content : null;
         }))
         .then((updated) => {
@@ -1692,6 +1692,7 @@ export function AppLayout() {
     // 不应每键都 disconnect + 重新 observe 整棵 DOM（ISS-159）。toc 变化时重建即可。
   }, [editorMode, resolveTocHeadings, toc, rightPanelMode]);
 
+  const resourcePath = file.path || file.resourceBasePath || '';
   const editorPane = isDocx ? (
     <div className="editor-pane readonly-pane">
       <span>Word 文件为只读</span>
@@ -1714,13 +1715,13 @@ export function AppLayout() {
     <Suspense fallback={<div className="html-presentation-pane lazy-pane" aria-label={t('htmlPresentationAria')} />}>
       <HtmlPresentationPane
         source={file.content}
-        filePath={file.path}
+        filePath={resourcePath}
         onBack={() => setHtmlPresentationVisible(false)}
       />
     </Suspense>
   ) : (
     <Suspense fallback={<div className="wysiwyg-editor-pane lazy-pane"><span>所见即所得编辑器加载中</span></div>}>
-      <WysiwygEditorPane key={activeTabId} documentId={activeTabId} source={file.content} onChange={handleContentChange} onUserInput={handleUserInput} flushInputRef={flushInputRef} onViewComplexTable={handleHtmlTableView} filePath={file.path} onHistoryApiChange={setHistoryApi} />
+      <WysiwygEditorPane key={activeTabId} documentId={activeTabId} source={file.content} onChange={handleContentChange} onUserInput={handleUserInput} flushInputRef={flushInputRef} onViewComplexTable={handleHtmlTableView} filePath={resourcePath} onHistoryApiChange={setHistoryApi} />
     </Suspense>
   );
 
@@ -1732,7 +1733,7 @@ export function AppLayout() {
         canExport={Boolean(file.path)}
         onExportWord={handleExportWord}
         onClose={() => updateActiveTabMeta({ rightPanelMode: 'none' })}
-        filePath={file.path}
+        filePath={resourcePath}
       />
     </Suspense>
   ) : rightPanelMode === 'wechat' && !isDocx ? (
@@ -1741,7 +1742,7 @@ export function AppLayout() {
         source={file.content}
         fileName={file.name}
         onClose={() => updateActiveTabMeta({ rightPanelMode: 'none' })}
-        filePath={file.path}
+        filePath={resourcePath}
       />
     </Suspense>
   ) : null;

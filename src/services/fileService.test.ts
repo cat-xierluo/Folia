@@ -176,13 +176,34 @@ describe('fileService', () => {
       dialogMock.save.mockResolvedValueOnce('/tmp/新稿.md');
       tauriCoreMock.invoke.mockResolvedValue(undefined);
       const saved = await save(file, prepare);
-      expect(prepare).toHaveBeenCalledWith('/tmp/新稿.md');
+      expect(prepare).toHaveBeenCalledWith('/tmp/新稿.md', file.content);
       expect(tauriCoreMock.invoke).toHaveBeenCalledTimes(1);
       expect(tauriCoreMock.invoke).toHaveBeenCalledWith('write_opened_document', { path: '/tmp/新稿.md', content });
       expect(saved).toMatchObject({ path: '/tmp/新稿.md', name: '新稿.md', dirty: false, content, lastSavedContent: content });
       expect(file.content).toBe('![](blob:tmp)');
     });
   }
+
+  it('异目录保存恢复副本时换算原图路径，保留本次落盘的新图路径', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    const file = {
+      ...createEmptyFile(), resourceBasePath: '/case/original.md', dirty: true,
+      content: '![原图](./old.png) ![新图](blob:tmp)',
+    };
+    dialogMock.save.mockResolvedValueOnce('/out/copy.md');
+    tauriCoreMock.invoke.mockResolvedValue(undefined);
+    const saved = await saveFile(file, async (path, source) => {
+      expect(path).toBe('/out/copy.md');
+      expect(source).toBe('![原图](../case/./old.png) ![新图](blob:tmp)');
+      return source.replace('blob:tmp', './copy.assets/new.png');
+    });
+    const content = '![原图](../case/./old.png) ![新图](./copy.assets/new.png)';
+    expect(tauriCoreMock.invoke).toHaveBeenCalledWith('write_opened_document', { path: '/out/copy.md', content });
+    expect(saved).toMatchObject({ path: '/out/copy.md', dirty: false, content, lastSavedContent: content });
+    expect(saved.resourceBasePath).toBeUndefined();
+    expect(file.resourceBasePath).toBe('/case/original.md');
+    expect(file.content).toBe('![原图](./old.png) ![新图](blob:tmp)');
+  });
 
   it('取消有原路径的另存为时不准备图片、不写回原稿', async () => {
     const file = { ...createEmptyFile(), path: '/tmp/原稿.md', dirty: true };

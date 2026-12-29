@@ -16,6 +16,7 @@ async function openDocument(page: Page, content: string, options: {
   pauseSecondWrite?: boolean;
   sibling?: boolean;
   siblingPath?: string;
+  backup?: { text: string; editor: 'source' | 'wysiwyg'; dirty: boolean };
   childLabel?: string;
   rejectTearOff?: boolean;
   assignedImage?: string;
@@ -39,6 +40,20 @@ async function openDocument(page: Page, content: string, options: {
           file: { path: options.siblingPath ?? '', name: '副本.md', content: '副本原文', dirty: true, lastSavedContent: '', fileType: 'markdown' },
           editorMode: 'source', rightPanelMode: 'none',
         }] : [])],
+      }));
+    }
+    if (options.backup && !sessionStorage.getItem('backupSeeded')) {
+      sessionStorage.setItem('backupSeeded', '1');
+      const { text, editor, dirty } = options.backup;
+      const original = '/synthetic/case/原稿.md';
+      localStorage.setItem('folia-last-opened-file', original);
+      sessionStorage.setItem('external', '目标已修改原件');
+      localStorage.setItem('folia.session.v1', JSON.stringify({
+        version: 1, recentFiles: [], activeTabId: '', tabs: [],
+        transferBackups: [{
+          id: 'pending', isPlaceholder: false, draftPersisted: true, editorMode: editor, rightPanelMode: 'none',
+          file: { path: original, name: '原稿.md', content: text, dirty, lastSavedContent: dirty ? '' : text, fileType: 'markdown' },
+        }],
       }));
     }
     const writes: unknown[] = [];
@@ -85,6 +100,14 @@ async function openDocument(page: Page, content: string, options: {
             sessionStorage.setItem('detached', String(args.label));
           }
           if (cmd === 'confirm_close') sessionStorage.setItem('closeConfirmed', '1');
+          if (options.backup && (cmd === 'read_media_as_data_url' || cmd === 'read_presentation_resource')) {
+            const imagePath = String(args.path).replaceAll('/./', '/');
+            sessionStorage.setItem(cmd, imagePath);
+            if (imagePath !== '/synthetic/case/原稿.assets/pic.png') throw new Error('图片路径不匹配');
+            const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+            return cmd === 'read_media_as_data_url' ? 'data:image/png;base64,' + png
+              : Uint8Array.from(atob(png), (c) => c.charCodeAt(0)).buffer;
+          }
           if (cmd === 'plugin:dialog|message') sessionStorage.setItem('message', String(args.message));
           if (cmd === 'read_opened_document') {
             sessionStorage.setItem('reads', String(++reads));
@@ -603,6 +626,93 @@ test('窗口交接失去锁且通知丢失，重载后只允许手动打开无�
   expect(recovered.id).not.toBe('sibling');
   expect(recovered.file).toMatchObject({ path: '', dirty: true, content: '副本原文待移交' });
   await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+});
+
+test('窗口交接接收方关闭并被主窗口回收，丢失通知的源窗口仍能确认移交', async ({ page, context }) => {
+  const child = await context.newPage();
+  const receiver = await context.newPage();
+  await openDocument(page, '主窗口原稿', { dirty: true });
+  await expect(page.locator('.cm-content')).toHaveText('主窗口原稿');
+  const a = 'tab-window-a';
+  const b = 'tab-window-b';
+  await page.evaluate(([a, b]) => {
+    const first = JSON.parse(localStorage.getItem('folia.session.v1')!);
+    for (const label of [a, b]) {
+      const tab = first.tabs[0];
+      tab.id = label === a ? 'sibling' : 'second';
+      tab.file.name = tab.id + '.md';
+      tab.file.path = '/synthetic/' + tab.id + '.md';
+      tab.file.content = label === a ? '三窗移交稿' : '接收方原稿';
+      localStorage.setItem('folia.session.v1.window.' + label, JSON.stringify({ ...first, activeTabId: tab.id }));
+    }
+  }, [a, b]);
+  await child.addInitScript(() => window.addEventListener('storage', (event) => event.stopImmediatePropagation(), true));
+  await openDocument(receiver, '', { childLabel: b });
+  await expect(receiver.locator('.cm-content')).toHaveText('接收方原稿');
+  await openDocument(child, '', { childLabel: a });
+  await expect(child.locator('.cm-content')).toHaveText('三窗移交稿');
+  await child.evaluate(([sourceLabel, targetLabel]) => {
+    window.dispatchEvent(new CustomEvent('synthetic-event', {
+      detail: { event: 'tab:drop-requested', payload: { tabId: 'sibling', sourceLabel, targetLabel } },
+    }));
+  }, [a, b]);
+  await expect.poll(() => child.evaluate(() => sessionStorage.getItem('mergeRequest'))).toContain('三窗移交稿');
+  await deliverMerge(receiver, child);
+  await expect(receiver.locator('.cm-content')).toHaveText('三窗移交稿');
+  await receiver.close();
+  await page.evaluate((label) => {
+    window.dispatchEvent(new CustomEvent('synthetic-event', {
+      detail: { event: 'window:closed', payload: { label, remainingTabIds: ['second', 'sibling'] } },
+    }));
+  }, b);
+  expect(await page.evaluate((label) => localStorage.getItem('folia.session.v1.window.' + label), b)).toBeNull();
+  await expect(page.locator('.tabbar-tab')).toHaveCount(3);
+  await expect.poll(() => child.evaluate(() => sessionStorage.getItem('childClosed')), { timeout: 9000 }).toBe('1');
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  // 关闭窗口时按列表顺序激活第一个回收标签，逐个确认三份稿件都只有一份。
+  await expect(page.locator('.cm-content')).toHaveText('接收方原稿');
+  await page.locator('.tabbar-tab').filter({ hasText: 'sibling.md' }).click();
+  await expect(page.locator('.cm-content')).toHaveText('三窗移交稿');
+  await page.locator('.tabbar-tab').first().click();
+  await expect(page.locator('.cm-content')).toHaveText('主窗口原稿');
+  await expect(page.locator('.tabbar-tab')).toHaveCount(3);
+});
+
+test('窗口交接的干净大文件备份重载后保留当时正文，不重读目标窗口的新版本', async ({ page }) => {
+  const text = '旧版开始' + '草'.repeat(270000) + '旧版结束';
+  await openDocument(page, '', { backup: { text, editor: 'source', dirty: false } });
+  const recover = page.getByRole('button', { name: '打开备份副本' });
+  await expect(recover).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await page.reload();
+  await recover.click();
+  await expect(page.locator('.cm-content')).toContainText('旧版开始');
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  expect(await page.evaluate((expected) => {
+    const session = JSON.parse(localStorage.getItem('folia.session.v1')!);
+    return session.tabs.length === 1 && session.tabs[0].file.content === expected && !session.tabs[0].file.path;
+  }, text)).toBe(true);
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBeNull();
+});
+
+test('窗口交接恢复副本沿用原目录预览图片，异目录保存后 Word 仍嵌入原图', async ({ page }) => {
+  const text = '图片证据\n\n![证据](./原稿.assets/pic.png)\n';
+  await openDocument(page, '', { backup: { text, editor: 'wysiwyg', dirty: true } });
+  await page.getByRole('button', { name: '打开备份副本' }).click();
+  const image = page.locator('.vditor-ir .vditor-reset img').first();
+  await expect(image).toHaveAttribute('src', /^data:image\/png/);
+  await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBe(1);
+  await page.keyboard.press('Control+s');
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toMatch(/case\/(?:\.\/)?原稿\.assets\/pic\.png/);
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('writes'))).toContain('/synthetic/一 审.md');
+  await page.keyboard.press('Control+Shift+KeyE');
+  await expect.poll(() => page.evaluate(() => !!sessionStorage.getItem('wordBytes'))).toBe(true);
+  const data = await page.evaluate(() => JSON.parse(sessionStorage.getItem('wordBytes')!) as number[]);
+  const zip = await JSZip.loadAsync(Uint8Array.from(data));
+  expect(await page.evaluate(() => sessionStorage.getItem('read_presentation_resource'))).toBe('/synthetic/case/原稿.assets/pic.png');
+  const media = zip.file(/^word\/media\/.+\.png$/);
+  expect(media).toHaveLength(1);
+  expect(await media[0].async('base64')).toBe('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
 });
 
 test('窗口交接未被接收时恢复源标签并拒绝迟到的旧请求', async ({ page, context }) => {

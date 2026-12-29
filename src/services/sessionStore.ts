@@ -4,6 +4,10 @@ import { DRAFT_PERSIST_MAX_BYTES } from '../types/session';
 export const SESSION_STORAGE_KEY = 'folia.session.v1';
 const WINDOW_PREFIX = SESSION_STORAGE_KEY + '.window.';
 const transferKey = (id: string) => `folia.transfer.${id}`;
+function awaitingConfirmation(id: string): boolean {
+  const marker = localStorage.getItem(transferKey(id));
+  return marker === 'pending' || marker === 'claim';
+}
 
 // 每个窗口只写自己的会话。加载时恢复待确认的回执，普通备份无需重读整份 JSON。
 const outstanding = new Map<string, string[]>();
@@ -120,12 +124,13 @@ function serializeSession(session: SessionState, receipts?: string[], compact = 
     return copy;
   };
   const tabs = session.tabs.map(prepare);
-  const backups = session.transferBackups?.map(prepare) ?? [];
-  const groups = backups.length ? [tabs, backups] : [tabs];
+  // 接收方可能已改写原文件。即使是干净的文本备份，也不能用未来的磁盘内容替换。
+  const backups = session.transferBackups?.map((tab) =>
+    tab.file.fileType === 'docx' ? prepare(tab) : { ...tab, file: omitDocxHtml(tab.file) });
 
   // 超大未保存正文已必然超限，避免每次停顿都在主线程构造多 MB 的无用 JSON。
-  const text = groups.reduce((size, group) => group.reduce(
-    (sum, tab) => sum + (canReload(tab) ? 0 : textSize(tab)), size), 0);
+  const backupSize = backups?.reduce((sum, tab) => sum + textSize(tab), 0) ?? 0;
+  const text = tabs.reduce((sum, tab) => sum + (canReload(tab) ? 0 : textSize(tab)), backupSize);
   if (text > SESSION_PERSIST_MAX_BYTES) {
     return null;
   }
@@ -134,20 +139,20 @@ function serializeSession(session: SessionState, receipts?: string[], compact = 
     activeTabId: session.activeTabId,
     recentFiles: session.recentFiles,
     tabs,
-    transferBackups: backups.length ? backups : undefined,
+    transferBackups: backups?.length ? backups : undefined,
     transferReceipts: receipts?.length ? receipts : undefined,
   };
   const raw = JSON.stringify(persisted);
   if (raw.length <= SESSION_PERSIST_MAX_BYTES) return raw;
 
   // 每次只计算被降级标签的实际 JSON 长度差（包括转义字符），避免逐轮序列化整份会话。
-  const candidates = groups.flatMap((group) => group.map((tab, index) => ({ group, tab, index })))
+  const candidates = tabs.map((tab, index) => ({ tab, index }))
     .filter(({ tab }) => canReload(tab) && textSize(tab) > 0)
     .sort((a, b) => textSize(b.tab) - textSize(a.tab));
   let length = raw.length;
-  for (const { group, tab, index } of candidates) {
-    group[index] = degradeTab(tab);
-    length -= JSON.stringify(tab).length - JSON.stringify(group[index]).length;
+  for (const { tab, index } of candidates) {
+    tabs[index] = degradeTab(tab);
+    length -= JSON.stringify(tab).length - JSON.stringify(tabs[index]).length;
     if (length <= SESSION_PERSIST_MAX_BYTES) return JSON.stringify(persisted);
   }
   return null;
@@ -183,7 +188,7 @@ export function saveSession(session: SessionState, label = 'main', options: {
   transferReceipt?: string;
 } = {}): boolean {
   try {
-    const receipts = outstanding.get(label)?.filter((id) => localStorage.getItem(transferKey(id)) === 'pending') ?? [];
+    const receipts = outstanding.get(label)?.filter(awaitingConfirmation) ?? [];
     if (options.transferReceipt && !receipts.includes(options.transferReceipt)) receipts.push(options.transferReceipt);
     const raw = serializeSession(session, receipts);
     if (raw !== null) {
@@ -221,8 +226,8 @@ export async function acceptTabTransfer(ticket: TabTransfer, accept: () => boole
   const key = transferKey(ticket.id);
   await navigator.locks.request(key, () => {
     if (localStorage.getItem(key) !== 'pending' || Date.now() >= ticket.expiresAt) return;
-    // 同一条事件重复到达时，不能以“标签已存在”拒收，或在标签移走后再次接收。
-    for (const ids of outstanding.values()) if (ids.includes(ticket.id)) return;
+    // 先标记已开始接收。重复事件不再进入；后续快照消失时也能区分从未送达与结果未知。
+    localStorage.setItem(key, 'claim');
     // 成功回执已随正文原子写入，只需单独通知拒收。
     if (!accept()) localStorage.setItem(key, 'no');
   });
@@ -265,7 +270,11 @@ export async function awaitTransferReceipt(
       try {
         const accepted = await navigator.locks.request(key, () => {
           // 这里必须区分不存在和读取异常。后者不能作为恢复原标签的依据。
-          const received = observed || hasReceipt(localStorage.getItem(target), ticket.id);
+          // 回收窗口时先把回执转到交接键再移除快照，此处按相反顺序读取。
+          const snapshot = observed ? null : localStorage.getItem(target);
+          const marker = observed ? 'ok' : localStorage.getItem(key);
+          const received = marker === 'ok' || hasReceipt(snapshot, ticket.id);
+          if (!received && marker !== 'pending' && marker !== 'no') throw new TransferUnconfirmedError();
           try {
             localStorage.removeItem(key);
           } catch (error) {
@@ -292,7 +301,10 @@ export async function awaitTransferReceipt(
       }
     };
     const onChange = (event: StorageEvent) => {
-      if (event.key === target) {
+      if (event.key === key && event.newValue === 'ok') {
+        observed = true;
+        void finish();
+      } else if (event.key === target) {
         try {
           if (!hasReceipt(event.newValue, ticket.id)) return;
         } catch { return; } // 等超时后在锁内核对实际存储。
@@ -311,7 +323,19 @@ export async function awaitTransferReceipt(
 
 export function clearSession(label = 'main', expected?: string): void {
   try {
-    if (expected !== undefined && storedSnapshot(label) !== expected) return;
+    const raw = localStorage.getItem(sessionKey(label));
+    if (expected !== undefined && raw !== expected) return;
+    // 独立接收窗口可能先于源窗口关闭。主窗口回收后仍要保留它的成功凭据。
+    // 写入失败会直接跳到 catch，保留含回执的原快照供源端重查。
+    if (raw) {
+      const snapshot: unknown = JSON.parse(raw);
+      if (isPersistedSession(snapshot) && Array.isArray(snapshot.transferReceipts)) {
+        for (const id of snapshot.transferReceipts) {
+          if (typeof id === 'string' && awaitingConfirmation(id)) localStorage.setItem(transferKey(id), 'ok');
+        }
+      }
+    }
+    if (localStorage.getItem(sessionKey(label)) !== raw) return;
     localStorage.removeItem(sessionKey(label));
     outstanding.delete(label);
   } catch {

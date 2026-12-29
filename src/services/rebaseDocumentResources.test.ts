@@ -1,0 +1,158 @@
+import { describe, expect, it } from 'vitest';
+import { rebaseDocumentResources } from './rebaseDocumentResources';
+
+const from = '/case/原材料/备份.md';
+const to = '/case/输出/另存.md';
+const md = (text: string) => rebaseDocumentResources(text, from, to, 'markdown');
+const prefix = '../%E5%8E%9F%E6%9D%90%E6%96%99/';
+
+describe('rebaseDocumentResources', () => {
+  it('重定位行内图片、链接和引用定义，保留目标原有拼写、标题与换行', () => {
+    const input = [
+      '![证据](./案件.assets/证据.png?size=1#page)',
+      '[附件](../附件/合同\\ \\(1\\).pdf "标题")',
+      '[空格](<./有 空格(1).pdf>  \'标题\')',
+      '![图][图例] [链接][另一个]',
+      '[图例]: ./图片/1.png "图片标题"',
+      '[另一个]: <../案 件/文档.pdf#页> \'标题\'',
+    ].join('\r\n');
+    expect(md(input)).toBe([
+      `![证据](${prefix}./案件.assets/证据.png?size=1#page)`,
+      `[附件](${prefix}../附件/合同\\ \\(1\\).pdf "标题")`,
+      `[空格](<${prefix}./有 空格(1).pdf>  '标题')`,
+      '![图][图例] [链接][另一个]',
+      `[图例]: ${prefix}./图片/1.png "图片标题"`,
+      `[另一个]: <${prefix}../案 件/文档.pdf#页> '标题'`,
+    ].join('\r\n'));
+  });
+
+  it('路径换算指向同一资源，不新增绝对路径，目录名特殊字符安全编码', () => {
+    const oldFile = '/work/a (1)/old.md';
+    const newFile = '/work/output/deep/new.md';
+    const result = rebaseDocumentResources('![x](./p%20q.png?x=1#h)', oldFile, newFile, 'markdown');
+    expect(result).toBe('![x](../../a%20%281%29/./p%20q.png?x=1#h)');
+    const value = /\]\(([^)]*)\)/.exec(result)![1];
+    expect(decodeURI(new URL(value, 'file:///work/output/deep/new.md').href))
+      .toBe(decodeURI(new URL('./p%20q.png?x=1#h', 'file:///work/a%20(1)/old.md').href));
+  });
+
+  it('保护代码、转义的字面语法、普通文本和链接标题，避免跨界匹配', () => {
+    const input = [
+      '普通文本 src="./x.png" 和 \\![字面](./literal.png)',
+      '`![代码](./code.png)` 与 ``[链接](./code2)``',
+      '``多行\n![代码](./multiline)\n多行``',
+      '    ![缩进代码](./indent.png)',
+      '>     ![引用中的缩进代码](./quote-indent.png)',
+      '-     ![列表中的缩进代码](./list-indent.png)',
+      '```markdown', '![围栏](./fence.png)', '```',
+      '~~~', '[围栏](./fence2)', '~~~',
+      '> ```markdown', '> ![引用围栏](./quote-code.png)', '> ```',
+      '- ```markdown', '  ![列表围栏](./list-code.png)', '  ```',
+      '<!-- <img src="./comment.png"> -->',
+      '<![CDATA[<img src="./cdata.png">]]>',
+      '<?php echo "<img src=\'./instruction.png\'>"; ?>',
+      '<script>const x = "<img src=\\"./script.png\\">";</script>',
+      '<pre><img src="./pre.png"></pre>',
+      '[标题](./ok.png "[标题样例](./not-a-link.png)")',
+      '[嵌套 ![图片](./inner.png)](./outer.png)',
+      '[目标](./name[example](literal).png)',
+    ].join('\n');
+    const expected = input
+      .replace('./ok.png', `${prefix}./ok.png`)
+      .replace('./inner.png', `${prefix}./inner.png`)
+      .replace('./outer.png', `${prefix}./outer.png`)
+      .replace('./name[example](literal).png', `${prefix}./name[example](literal).png`);
+    expect(md(input)).toBe(expected);
+  });
+
+  it('保留片段、查询、网络、各种协议、绝对路径和转义后成为协议的链接', () => {
+    const input = [
+      '[片段](#part)', '[查询](?page=2)', '[网络](https://example.com/a)',
+      '[网络](//example.com/a)', '[邮件](mailto:a@b.test)', '[内存](blob:abc)',
+      '[内联](data:image/png;base64,AAAA)', '[绝对](/private/img.png)',
+      '[Windows](C:/private/img.png)', '[转义协议](https\\://example.com/a)',
+      '[转义片段](\\#part)',
+    ].join('\n');
+    expect(md(input)).toBe(input);
+  });
+
+  it('重定位静态 HTML 媒体与链接属性及 srcset，保留格式、网络项和 query 中实体', () => {
+    const input = `<a HREF='./a.html?q=1&amp;p=2#h'>链接</a><a href="./b.html#x&amp;y">片段</a><img src="./a&amp;b.png">\n` +
+      `<img alt="src='./fake'" src="./a.png" srcset="./a.png 1x, ../b.png 2x, https://example.test/c.png 3x">\n` +
+      `<video poster='./封面.jpg' src=./film.mp4></video><source srcset="data:image/png;base64,AAAA 1x, ./x.png 2x">`;
+    const result = rebaseDocumentResources(input, from, to, 'html');
+    expect(result).toBe(`<a HREF='${prefix}./a.html?q=1&amp;p=2#h'>链接</a><a href="${prefix}./b.html#x&amp;y">片段</a><img src="${prefix}./a&amp;b.png">\n` +
+      `<img alt="src='./fake'" src="${prefix}./a.png" srcset="${prefix}./a.png 1x, ${prefix}../b.png 2x, https://example.test/c.png 3x">\n` +
+      `<video poster='${prefix}./封面.jpg' src=${prefix}./film.mp4></video><source srcset="data:image/png;base64,AAAA 1x, ${prefix}./x.png 2x">`);
+  });
+
+  it('Markdown 中可处理 HTML 标签，但不处理 HTML 注释或代码标签', () => {
+    expect(md('前文 <img src="./x.png"> ` <img src="./code.png"> ` <!-- <img src="./c.png"> -->'))
+      .toBe(`前文 <img src="${prefix}./x.png"> \` <img src="./code.png"> \` <!-- <img src="./c.png"> -->`);
+  });
+
+  it('未配对反引号不能跨段遮住真实链接', () => {
+    expect(md('前文 ` 未闭合\n\n![真实](./a.png)\n\n后文 `'))
+      .toBe(`前文 \` 未闭合\n\n![真实](${prefix}./a.png)\n\n后文 \``);
+  });
+
+  it('Markdown 原生 HTML 块保留字面链接，只处理实际媒体标签', () => {
+    const input = '<div>\n![字面](./literal.png)\n<img src="./real.png">\n</div>\n\n![真实](./next.png)';
+    expect(md(input)).toBe(`<div>\n![字面](./literal.png)\n<img src="${prefix}./real.png">\n</div>\n\n![真实](${prefix}./next.png)`);
+  });
+
+  it('处理引用容器中的目标，不支持的跨行目标明确报错', () => {
+    expect(md('> [证据]: ./a.png "标题"\n- [附件]: ../b.pdf'))
+      .toBe(`> [证据]: ${prefix}./a.png "标题"\n- [附件]: ${prefix}../b.pdf`);
+    expect(() => md('![图片](\n./a.png)')).toThrow(/跨行/);
+    expect(() => md('![图片](./a.png\n)')).toThrow(/跨行/);
+    expect(() => md('[图片]:\n  ./a.png')).toThrow(/跨行/);
+    expect(() => md('[多行\n标题](./a.png)')).toThrow(/跨行/);
+  });
+
+  it('同目录逐字不变，docx 原样返回', () => {
+    const text = '![x](./a.png)\r\n<img src="./b">';
+    expect(rebaseDocumentResources(text, '/case/./旧.md', '/case/新.md', 'markdown')).toBe(text);
+    expect(rebaseDocumentResources(text, 'C:\\a\\x.docx', 'D:\\b\\y.docx', 'docx')).toBe(text);
+  });
+
+  it('支持 Windows 同盘与 UNC 共享，同目录大小写不敏感', () => {
+    expect(rebaseDocumentResources('![x](./a.png)', 'C:\\案件\\旧.md', 'c:\\输出\\新.md', 'markdown'))
+      .toBe('![x](../%E6%A1%88%E4%BB%B6/./a.png)');
+    expect(rebaseDocumentResources('[x](a)', 'C:\\Data\\a.md', 'c:\\data\\b.md', 'markdown')).toBe('[x](a)');
+    expect(rebaseDocumentResources('[x](a)', '\\\\server\\share\\a\\old.md', '\\\\SERVER\\share\\b\\new.md', 'markdown'))
+      .toBe('[x](../a/a)');
+  });
+
+  it('没有相对地址时可以跨盘保存，空白包裹的绝对链接不会被加前缀', () => {
+    const text = '纯文本与 [远端](https://example.test/a) 和 <img src=" https://example.test/x ">';
+    expect(rebaseDocumentResources(text, 'C:\\a\\x.md', 'D:\\b\\y.md', 'markdown')).toBe(text);
+    expect(md('内联 <img src=" ./x.png ">')).toBe('内联 <img src=" ' + prefix + './x.png ">');
+  });
+
+  it('原生 HTML 样式表与 SVG 图片只换算相对地址', () => {
+    const input = '<link rel="stylesheet" href="a.css"><svg><image xlink:href="./图.png"/><image href="#icon"/></svg>';
+    expect(rebaseDocumentResources(input, from, to, 'html'))
+      .toBe(input.replace('a.css', prefix + 'a.css').replace('./图.png', prefix + './图.png'));
+  });
+
+  it('保留长行中未闭合的方括号，按顺序换算后续多处图片', () => {
+    const unmatched = '['.repeat(50000);
+    const line = '![证据](./a.png) ';
+    expect(md(unmatched + '\n\n' + line.repeat(2000)))
+      .toBe(unmatched + '\n\n' + line.replace('./a.png', prefix + './a.png').repeat(2000));
+  });
+
+  it('无法安全表示的跨盘、不同共享根、非绝对路径以及 HTML base 抛错', () => {
+    expect(() => rebaseDocumentResources('[x](a)', 'C:\\a\\x.md', 'D:\\b\\y.md', 'markdown')).toThrow(/磁盘/);
+    expect(() => rebaseDocumentResources('[x](a)', '\\\\srv\\one\\x.md', '\\\\srv\\two\\y.md', 'markdown')).toThrow(/共享/);
+    expect(() => rebaseDocumentResources('[x](a)', 'relative/x.md', '/a/y.md', 'markdown')).toThrow(/绝对路径/);
+    expect(() => rebaseDocumentResources('[x](a)', '\\\\?\\C:\\a\\x.md', 'C:\\b\\y.md', 'markdown')).toThrow(/设备路径/);
+    expect(() => rebaseDocumentResources('<base href="../"><img src="./a">', from, to, 'html')).toThrow(/base/);
+    expect(() => rebaseDocumentResources('<img src="&#47;absolute.png">', from, to, 'html')).toThrow(/实体/);
+    expect(() => rebaseDocumentResources('<img src="&#47absolute.png">', from, to, 'html')).toThrow(/实体/);
+    expect(() => rebaseDocumentResources('<img src="a\\b.png">', from, to, 'html')).toThrow(/反斜杠/);
+    expect(() => rebaseDocumentResources('<img srcset="a.png,b.png 1x">', from, to, 'html')).toThrow(/歧义/);
+    expect(() => md('[x](&#47;absolute.png)')).toThrow(/实体/);
+  });
+});

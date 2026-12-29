@@ -163,6 +163,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     const current = stateRef.current;
     const index = current.tabs.indexOf(tab);
     if (index < 0 || transferring.current.has(tab.id) || closing.current) return false;
+    if (!tab.draftPersisted && tab.file.path && !tab.file.content && tab.file.fileType !== 'docx') return false;
     // 先将原稿存为不自动打开的备份。即使交接时刷新页面，也不会恢复第二个可写原件。
     transferring.current.set(tab.id, tab);
     if (closeIfEmpty && !persist({ ...current, tabs: current.tabs.filter((t) => t !== tab) }, undefined, true)) {
