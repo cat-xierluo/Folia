@@ -1447,15 +1447,15 @@ export function AppLayout() {
       void import('../services/fileService')
         .then(({ saveFile }) => saveFile(file, async (path, source) => {
           if (!isCurrent()) return null;
-          const tab = currentTab();
-          if (tab?.autoSaveGuard === 'verify') {
-            // 进入同一路径的写入队列后再核对，且先于图片落盘。读盘失败也不能覆盖。
-            const matches = await matchesLatestDisk({ path, content: file.lastSavedContent, diskBaseline: file.diskBaseline });
-            if (!isCurrent()) return null;
-            if (!matches) {
-              guardTabs([tab]);
-              return null;
-            }
+          // Every automatic write checks the actual saved bytes after entering
+          // this path's write queue and before persisting new image assets.
+          // Watcher delivery is not a guarantee (and auto-reload can be off).
+          const matches = await matchesLatestDisk({ path, content: file.lastSavedContent, diskBaseline: file.diskBaseline });
+          if (!isCurrent()) return null;
+          if (!matches) {
+            const tab = currentTab();
+            if (tab) guardTabs([tab]);
+            return null;
           }
           const content = await prepareContent(source, path);
           return isCurrent() ? content : null;
