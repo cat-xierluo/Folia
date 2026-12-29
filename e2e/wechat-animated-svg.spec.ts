@@ -11,6 +11,9 @@ const FIXTURE_PATH = `${REPO_ROOT}/fixtures/rich-media/animated-svg.md`;
 
 const MARKDOWN = readFileSync(FIXTURE_PATH, 'utf8');
 
+// CI 保留 Chromium 的真实剪贴板回读。共享桌面上可显式使用页内替身。
+const useMemoryClipboard = process.env.FOLIA_E2E_CLIPBOARD === 'memory';
+
 function makeSession(markdown: string): string {
   return JSON.stringify({
     version: 1,
@@ -35,6 +38,15 @@ function makeSession(markdown: string): string {
 }
 
 async function openArticle(page: Page, markdown: string) {
+  if (useMemoryClipboard) {
+    await page.addInitScript(() => {
+      let items: ClipboardItem[] = [];
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        write: async (data: ClipboardItem[]) => { items = data; },
+        read: async () => items,
+      } });
+    });
+  }
   await page.addInitScript((sessionJson) => {
     localStorage.setItem('folia.session.v1', sessionJson);
   }, makeSession(markdown));
@@ -44,6 +56,7 @@ async function openArticle(page: Page, markdown: string) {
 }
 
 async function copyAndExport(page: Page) {
+  if (!useMemoryClipboard) await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   const copyButton = page.getByRole('button', { name: '复制到公众号编辑器', exact: true });
   await copyButton.click();
   await expect(copyButton).toHaveClass(/\bok\b/);
@@ -131,8 +144,7 @@ test('SMIL 动态 SVG 在主 IR 与公众号 HTML 预览保留并推进', async 
   expect(second.article!.currentTime).toBeGreaterThan(first.article!.currentTime);
 });
 
-test('keyPoints 在真实剪贴板、下载 HTML 和预览中保留路径中点位置', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+test('keyPoints 在剪贴板、下载 HTML 和预览中保留路径中点位置', async ({ page }) => {
   await openArticle(page, MARKDOWN);
   const { clipboardHtml, exportedHtml } = await copyAndExport(page);
   const samples = await page.evaluate(async ({ clipboardHtml, exportedHtml, originalSvg }) => {
@@ -182,7 +194,6 @@ test('keyPoints 在真实剪贴板、下载 HTML 和预览中保留路径中点�
 });
 
 test('危险动画在清洗前整节点拒绝，预览、复制和导出均不请求外部 SVG', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const externalRequests: string[] = [];
   await context.route('**/smil-probe/**', (route) => {
     externalRequests.push(route.request().url());
@@ -266,3 +277,53 @@ test('运动路径只加载文档内引用，切到源码再返回仍然生效',
   expect(distance).toBeGreaterThan(20);
   expect(requests).toEqual([]);
 });
+
+for (const [name, reference, expectedId] of [
+  ['href', 'href="#smil-destination"', 'smil-destination'],
+  ['xlink:href', 'xlink:href="#smil-destination"', 'smil-destination'],
+  ['both', 'href="#smil-preferred" xlink:href="#smil-destination"', 'smil-preferred'],
+] as const) {
+  test(`本地动画目标 ${name} 在预览、复制和导出中不作用于父组`, async ({ page }) => {
+    const input = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="220" height="90">
+  <g id="smil-origin">
+    <rect width="80" height="60"/>
+    <set id="smil-fade" attributeName="opacity" to="0" begin="0s" dur="20s" fill="freeze" ${reference}/>
+  </g>
+  <rect id="smil-destination" x="120" width="40" height="60"/>
+  <rect id="smil-preferred" x="170" width="40" height="60"/>
+</svg>`;
+    await openArticle(page, `# 动画目标\n\n${input}\n`);
+    const { clipboardHtml, exportedHtml } = await copyAndExport(page);
+    const surfaces = await page.evaluate(() => ({
+      ir: document.querySelector('.vditor-ir #smil-fade')!.closest('svg')!.outerHTML,
+      preview: document.querySelector('.wechat-preview-article-shell svg')!.outerHTML,
+    }));
+    const samples: Record<string, unknown> = {};
+    for (const [surface, html] of Object.entries({ original: input, ...surfaces, copy: clipboardHtml, export: exportedHtml })) {
+      const isolated = await page.context().newPage();
+      await isolated.setContent(html);
+      samples[surface] = await isolated.evaluate(async () => {
+        const svg = document.querySelector('svg') as SVGSVGElement;
+        svg.pauseAnimations();
+        svg.setCurrentTime(1);
+        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        const animation = svg.querySelector('set') as SVGSetElement;
+        return {
+          target: animation.targetElement?.id,
+          destination: getComputedStyle(svg.querySelector('#smil-destination')!).opacity,
+          preferred: getComputedStyle(svg.querySelector('#smil-preferred')!).opacity,
+          parent: getComputedStyle(svg.querySelector('#smil-origin')!).opacity,
+        };
+      });
+      await isolated.close();
+    }
+    for (const [surface, sample] of Object.entries(samples)) {
+      expect(sample, surface).toEqual({
+        target: expectedId,
+        destination: expectedId === 'smil-destination' ? '0' : '1',
+        preferred: expectedId === 'smil-preferred' ? '0' : '1',
+        parent: '1',
+      });
+    }
+  });
+}
