@@ -509,6 +509,43 @@ test('窗口交接在目标窗口保存新草稿后才关闭源窗口', async ({
   await expect(page.locator('.tabbar-tab')).toHaveCount(2);
 });
 
+test('窗口交接回信丢失且标记清理失败时，普通备份和重载后仍只有一个可写副本', async ({ page, context }) => {
+  const child = await context.newPage();
+  await child.addInitScript(() => {
+    // 丢弃通知，让源窗口在超时后主动核对目标快照。
+    window.addEventListener('storage', (event) => event.stopImmediatePropagation(), true);
+    const removeItem = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (key) {
+      if (this === localStorage && key.startsWith('folia.transfer.')) {
+        sessionStorage.setItem('cleanupRejected', '1');
+        throw new DOMException('cleanup blocked', 'SecurityError');
+      }
+      removeItem.call(this, key);
+    };
+  });
+  await startMergeBack(page, child);
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (this === localStorage && key.startsWith('folia.transfer.') && value === 'ok') {
+        throw new DOMException('ack blocked', 'QuotaExceededError');
+      }
+      setItem.call(this, key, value);
+    };
+  });
+  await deliverMerge(page, child);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await page.reload();
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await expect.poll(() => child.evaluate(() => sessionStorage.getItem('cleanupRejected')), { timeout: 9000 }).toBe('1');
+  await expect.poll(() => child.evaluate(() => sessionStorage.getItem('childClosed')), { timeout: 3000 }).toBe('1');
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+});
+
 test('窗口交接未被接收时恢复源标签并拒绝迟到的旧请求', async ({ page, context }) => {
   const child = await context.newPage();
   await startMergeBack(page, child);

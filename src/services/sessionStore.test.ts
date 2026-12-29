@@ -120,25 +120,79 @@ describe('窗口移交回执', () => {
     expect(storedSnapshot('main')).toBe(raw);
   });
 
-  it('只接受目标窗口和当前请求对应的回执，普通备份不继承回执', async () => {
+  it('只接受目标窗口和本次请求对应的回执，确认后的普通备份移除回执', async () => {
     const first = makeTab('tab', '新正文', true);
     const next = { ...emptySession(), tabs: [first], activeTabId: first.id };
     const ticket = { id: 'specific', expiresAt: Date.now() + 2000 };
     const done = vi.fn();
     const pending = awaitTransferReceipt('main', ticket, async () => {}).then(done);
-    const receipt = JSON.stringify({ ...next, version: 1, transferReceipt: ticket.id });
+    const receipt = JSON.stringify({ ...next, version: 1, transferReceipts: [ticket.id] });
     window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY + '.window.other', newValue: receipt }));
     window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: '{' }));
-    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: JSON.stringify({ transferReceipt: 'old' }) }));
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: JSON.stringify({ ...next, version: 1, transferReceipts: ['old'] }) }));
     await Promise.resolve();
     expect(done).not.toHaveBeenCalled();
     await acceptTabTransfer(ticket, () => saveSession(next, 'main', { transferReceipt: ticket.id }));
-    window.dispatchEvent(new StorageEvent('storage', { key: 'folia.transfer.' + ticket.id, newValue: 'ok' }));
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: storedSnapshot('main') }));
     await pending;
     expect(done).toHaveBeenCalledOnce();
     expect(loadSession()).toEqual(next);
     expect(saveSession(loadSession())).toBe(true);
-    expect(JSON.parse(storedSnapshot('main')!)).not.toHaveProperty('transferReceipt');
+    expect(JSON.parse(storedSnapshot('main')!)).not.toHaveProperty('transferReceipts');
+  });
+
+  it('两笔交接分别确认，重载、普通备份和配额不足都不覆盖未确认的回执', async () => {
+    const one = { id: 'one', expiresAt: Date.now() + 3000 };
+    const two = { id: 'two', expiresAt: Date.now() + 3000 };
+    const a = makeTab('a', '来自第一窗口', true);
+    const b = makeTab('b', '来自第二窗口', true);
+    const first = { ...emptySession(), tabs: [a], activeTabId: a.id };
+    const both = { ...first, tabs: [a, b], activeTabId: b.id };
+    const pending = awaitTransferReceipt('main', one, async () => {});
+    await acceptTabTransfer(one, () => saveSession(first, 'main', { transferReceipt: one.id }));
+    const duplicate = vi.fn(() => false);
+    await acceptTabTransfer(one, duplicate);
+    expect(duplicate).not.toHaveBeenCalled();
+    expect(saveSession(first)).toBe(true);
+    const another = awaitTransferReceipt('main', two, async () => {});
+    await acceptTabTransfer(two, () => saveSession(both, 'main', { transferReceipt: two.id }));
+    expect(saveSession(loadSession())).toBe(true);
+    const raw = storedSnapshot('main')!;
+    expect(JSON.parse(raw).transferReceipts).toEqual([one.id, two.id]);
+    const huge = makeTab('a', 'x'.repeat(SESSION_PERSIST_MAX_BYTES + 1), true);
+    expect(saveSession({ ...both, tabs: [huge, { ...b, file: { ...b.file, content: '新编辑' } }] })).toBe(false);
+    expect(storedSnapshot('main')).toBe(raw);
+    // 第一笔通知丢失，第二笔的发送方只处理自己的回执。
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: SESSION_STORAGE_KEY, newValue: JSON.stringify({ ...JSON.parse(raw), transferReceipts: [two.id] }),
+    }));
+    await another;
+    expect(saveSession(both)).toBe(true);
+    expect(JSON.parse(storedSnapshot('main')!).transferReceipts).toEqual([one.id]);
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: storedSnapshot('main') }));
+    await pending;
+    expect(saveSession(both)).toBe(true);
+    expect(JSON.parse(storedSnapshot('main')!)).not.toHaveProperty('transferReceipts');
+  });
+
+  it('没有收到存储通知且清理标记失败，超时后仍以已落盘的正文为准', async () => {
+    vi.useFakeTimers();
+    const remove = vi.spyOn(localStorage, 'removeItem').mockImplementationOnce(() => { throw new Error('清理失败'); });
+    try {
+      const ticket = { id: 'cleanup', expiresAt: Date.now() + 4000 };
+      const next = { ...emptySession(), tabs: [makeTab('doc', '已接收', true)], activeTabId: 'doc' };
+      const pending = awaitTransferReceipt('main', ticket, async () => {});
+      await acceptTabTransfer(ticket, () => saveSession(next, 'main', { transferReceipt: ticket.id }));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(saveSession(next)).toBe(true);
+      await vi.advanceTimersByTimeAsync(3200);
+      await expect(pending).resolves.toBeUndefined();
+      expect(remove).toHaveBeenCalledWith('folia.transfer.' + ticket.id);
+      expect(loadSession()).toEqual(next);
+    } finally {
+      remove.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('只有接收快照落盘、窗口来不及回信时，源窗口也能识别正确的回执', async () => {
