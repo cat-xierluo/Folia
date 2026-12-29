@@ -2,7 +2,7 @@ mod window_state;
 
 use std::{
   borrow::Cow,
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   path::{Path, PathBuf},
   sync::{Arc, Mutex},
   time::Instant,
@@ -17,7 +17,7 @@ use notify::{
 
 struct OpenedPaths(Mutex<Vec<String>>);
 
-/// 全局监听状态：路径 → (watcher, 最近一次事件时间戳)
+/// 全局监听状态：路径 → (watcher, 所属窗口集合, 最近一次事件时间戳)
 ///
 /// 设计要点（ISS-162）：
 /// - watcher 必须常驻，否则一释放就停止监听。放 `tauri::State` 而不是局部。
@@ -39,6 +39,8 @@ struct TabWindowEntry {
 struct WatchEntry {
   /// 持有 watcher 即维持监听句柄；Drop 时 watcher 停止监听。
   _watcher: RecommendedWatcher,
+  /// 同一路径可能由多个窗口同时监听；同一窗口重复注册保持幂等。
+  owners: HashSet<String>,
   /// 最近一次 notify 事件时间；轮询补 emit 时跳过时间窗内的相同路径。
   last_event: Mutex<Instant>,
 }
@@ -752,14 +754,8 @@ fn is_denied_root(path: &Path) -> bool {
   false
 }
 
-/// 监听前路径校验：
-/// 1. 必须是绝对路径；
-/// 2. 不命中黑名单前缀（即使路径在跨平台测试机上不存在也要先拒，阻止
-///    攻击者用 `C:\Windows\Whatever` 之类不存在的盘符路径绕过前缀校验）；
-/// 3. 文件 / 目录必须存在（避免 watcher 在不存在的路径上立刻报错）。
-///
-/// 返回规范化（去尾部分隔符）后的 `PathBuf`，方便后续作 HashMap key。
-fn validate_watch_path(raw: &str) -> Result<PathBuf, String> {
+/// 注册和取消监听使用同一个路径键。取消监听不需要目标仍存在。
+fn watch_path_key(raw: &str) -> Result<PathBuf, String> {
   let path = PathBuf::from(raw);
   if !is_absolute_path(&path) {
     return Err(format!("path must be absolute: {raw}"));
@@ -767,20 +763,78 @@ fn validate_watch_path(raw: &str) -> Result<PathBuf, String> {
   if is_denied_root(&path) {
     return Err(format!("path is on the denied roots list: {raw}"));
   }
-  if !path.exists() {
-    return Err(format!("path does not exist: {raw}"));
-  }
-  // 去掉尾部分隔符以保证重复监听同路径只占一个槽位。
   let trimmed = path.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
   Ok(PathBuf::from(trimmed))
 }
 
+fn validate_watch_path(raw: &str) -> Result<PathBuf, String> {
+  let path = watch_path_key(raw)?;
+  if !path.exists() {
+    return Err(format!("path does not exist: {raw}"));
+  }
+  Ok(path)
+}
+
+/// 同一路径已有监听时，仅登记另一个窗口，不重复创建 native watcher。
+fn add_watch_owner(state: &AppState, key: &Path, owner: &str) -> bool {
+  let mut watchers = state.watchers.lock().unwrap();
+  if let Some(entry) = watchers.get_mut(key) {
+    entry.owners.insert(owner.to_owned());
+    return true;
+  }
+  false
+}
+
+/// 并发注册可能在创建 watcher 后发现路径已登记；合并所有权，锁外释放冗余句柄。
+fn register_watch_entry(state: &AppState, key: PathBuf, entry: WatchEntry) {
+  let unused = {
+    let mut watchers = state.watchers.lock().unwrap();
+    if let Some(existing) = watchers.get_mut(&key) {
+      existing.owners.extend(entry.owners.iter().cloned());
+      Some(entry)
+    } else {
+      watchers.insert(key, entry);
+      None
+    }
+  };
+  drop(unused);
+}
+
+fn release_watch_owner(state: &AppState, key: &Path, owner: &str) {
+  let removed = {
+    let mut watchers = state.watchers.lock().unwrap();
+    let empty = watchers.get_mut(key).is_some_and(|entry| {
+      entry.owners.remove(owner);
+      entry.owners.is_empty()
+    });
+    if empty { watchers.remove(key) } else { None }
+  };
+  // notify 回调也会获取 watchers 锁，不能持锁销毁 watcher。
+  drop(removed);
+}
+
+fn release_window_watches(state: &AppState, owner: &str) {
+  let removed = {
+    let mut watchers = state.watchers.lock().unwrap();
+    let empty: Vec<PathBuf> = watchers.iter_mut().filter_map(|(key, entry)| {
+      entry.owners.remove(owner);
+      entry.owners.is_empty().then(|| key.clone())
+    }).collect();
+    empty.iter().filter_map(|key| watchers.remove(key)).collect::<Vec<_>>()
+  };
+  drop(removed);
+}
+
 /// 注册一个文件 / 目录监听，事件通过 `watch:changed` emit 到前端（ISS-162）。
-///
 /// 错误通过 `watch:error` emit 而非 panic，确保 watcher 后台任务异常不拖垮应用。
 #[tauri::command]
-fn watch_path(path: String, app: tauri::AppHandle) -> Result<(), String> {
+fn watch_path(path: String, window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
   let canonical = validate_watch_path(&path)?;
+  let owner = window.label();
+  let state = app.state::<AppState>();
+  if add_watch_owner(&state, &canonical, owner) {
+    return Ok(());
+  }
 
   let app_for_handler = app.clone();
   let canonical_for_handler = canonical.clone();
@@ -876,29 +930,21 @@ fn watch_path(path: String, app: tauri::AppHandle) -> Result<(), String> {
 
   let entry = WatchEntry {
     _watcher: watcher,
+    owners: HashSet::from([owner.to_owned()]),
     last_event: Mutex::new(last_event),
   };
-
-  let state = app.state::<AppState>();
-  let mut watchers = state.watchers.lock().unwrap();
-  // 同一路径重复 watch：直接覆盖，不留泄漏句柄。
-  watchers.insert(canonical.clone(), entry);
+  register_watch_entry(&state, canonical, entry);
 
   Ok(())
 }
 
 /// 取消监听指定路径；路径未注册时返回 Ok(()) 而非 Err（幂等）。
 #[tauri::command]
-fn unwatch_path(path: String, app: tauri::AppHandle) -> Result<(), String> {
-  let canonical = match validate_watch_path(&path) {
-    Ok(canonical) => canonical,
-    // 取消监听时对路径做容错：黑名单 / 相对路径 / 不存在都直接视为未注册。
-    Err(_) => return Ok(()),
-  };
-
-  let state = app.state::<AppState>();
-  let mut watchers = state.watchers.lock().unwrap();
-  watchers.remove(&canonical);
+fn unwatch_path(path: String, window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+  // 即使目标文件已被外部删除，仍需回收原路径的登记。
+  if let Ok(key) = watch_path_key(&path) {
+    release_watch_owner(&app.state::<AppState>(), &key, window.label());
+  }
   Ok(())
 }
 
@@ -1364,6 +1410,10 @@ pub fn run() {
       Ok(())
     })
     .on_window_event(|window, event| {
+      // 原生销毁窗口时 WebView 不一定执行 React cleanup；只撤销这个窗口的所有权。
+      if matches!(event, tauri::WindowEvent::Destroyed) {
+        release_window_watches(&window.app_handle().state::<AppState>(), window.label());
+      }
       if matches!(
         event,
         tauri::WindowEvent::Moved(_)
@@ -1837,9 +1887,10 @@ mod tests {
     let watcher: RecommendedWatcher = notify::recommended_watcher(|_| {}).unwrap();
     let entry = WatchEntry {
       _watcher: watcher,
+      owners: HashSet::from(["main".to_owned()]),
       last_event: Mutex::new(Instant::now()),
     };
-    state.watchers.lock().unwrap().insert(key, entry);
+    register_watch_entry(state, key, entry);
   }
 
   #[test]
@@ -1931,15 +1982,14 @@ mod tests {
       push_watcher_for_test(&state, key.clone());
       assert_eq!(state.watchers.lock().unwrap().len(), baseline + 1);
 
-      // 模拟 unwatch_path：直接 remove。
-      state.watchers.lock().unwrap().remove(&key);
+      release_watch_owner(&state, &key, "main");
       assert_eq!(state.watchers.lock().unwrap().len(), baseline);
     }
   }
 
   #[test]
   fn watch_state_dedupes_duplicate_path() {
-    // 同一路径重复注册：后注册的 watcher 覆盖前一个，不应泄漏。
+    // 同一路径重复注册：复用第一个 watcher，不应增加引用或泄漏句柄。
     let state = fresh_state();
     let key = temp_path("dedup.md");
     std::fs::write(&key, b"x").unwrap();
@@ -1960,11 +2010,65 @@ mod tests {
     std::fs::write(&key, b"x").unwrap();
     push_watcher_for_test(&state, key.clone());
 
-    state.watchers.lock().unwrap().remove(&key);
-    // 二次 remove 仍返回空。
-    state.watchers.lock().unwrap().remove(&key);
+    release_watch_owner(&state, &key, "main");
+    // 二次 unwatch 仍返回空。
+    release_watch_owner(&state, &key, "main");
     assert_eq!(state.watchers.lock().unwrap().len(), 0);
     let _ = std::fs::remove_file(key);
+  }
+
+  #[test]
+  fn watch_owners_keep_shared_path_until_last_window_leaves() {
+    let state = fresh_state();
+    let key = temp_path("shared.md");
+    push_watcher_for_test(&state, key.clone());
+    assert!(add_watch_owner(&state, &key, "tab-window-a"));
+    assert!(add_watch_owner(&state, &key, "tab-window-a"));
+    assert_eq!(state.watchers.lock().unwrap()[&key].owners.len(), 2);
+
+    release_watch_owner(&state, &key, "main");
+    release_watch_owner(&state, &key, "main");
+    assert_eq!(state.watchers.lock().unwrap()[&key].owners, HashSet::from(["tab-window-a".to_owned()]));
+    release_watch_owner(&state, &key, "tab-window-a");
+    assert!(state.watchers.lock().unwrap().is_empty());
+  }
+
+  #[test]
+  fn unwatch_releases_owner_after_file_has_been_removed() {
+    let state = fresh_state();
+    let path = temp_path("deleted-watch.md");
+    std::fs::write(&path, b"x").unwrap();
+    let raw = path.to_string_lossy();
+    let key = validate_watch_path(&raw).unwrap();
+    push_watcher_for_test(&state, key.clone());
+    std::fs::remove_file(&path).unwrap();
+    assert!(validate_watch_path(&raw).is_err());
+
+    let removed_key = watch_path_key(&raw).unwrap();
+    assert_eq!(removed_key, key);
+    release_watch_owner(&state, &removed_key, "main");
+    assert!(state.watchers.lock().unwrap().is_empty());
+  }
+
+  #[test]
+  fn destroying_window_releases_its_exclusive_watches_and_keeps_shared_watches() {
+    let state = fresh_state();
+    let shared = temp_path("shared-window.md");
+    let exclusive = temp_path("exclusive-window.md");
+    push_watcher_for_test(&state, shared.clone());
+    push_watcher_for_test(&state, exclusive.clone());
+    assert!(add_watch_owner(&state, &shared, "tab-window-b"));
+
+    release_window_watches(&state, "main");
+    {
+      let watchers = state.watchers.lock().unwrap();
+      assert!(!watchers.contains_key(&exclusive));
+      assert_eq!(watchers[&shared].owners, HashSet::from(["tab-window-b".to_owned()]));
+    }
+    release_window_watches(&state, "main");
+    assert_eq!(state.watchers.lock().unwrap().len(), 1);
+    release_window_watches(&state, "tab-window-b");
+    assert!(state.watchers.lock().unwrap().is_empty());
   }
 
   #[test]
