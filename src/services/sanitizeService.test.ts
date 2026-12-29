@@ -137,6 +137,20 @@ describe('sanitizeForVditor', () => {
     expect(sanitized).toContain('type="translate"');
   });
 
+  it('运动路径仅保留本地片段，同时检查 href 和 xlink:href', () => {
+    const html = sanitizeForVditor([
+      '<svg><path id="轨迹" d="M0 0 L80 0"/><circle><animateMotion dur="3s">',
+      '<mpath href="#轨迹"/><mpath xlink:href="#p"/>',
+      '<mpath href="route.svg#p"/><mpath xlink:href="https://example.invalid/map.svg#p"/>',
+      '<mpath href="#p" xlink:href="//example.invalid/map.svg#p"/>',
+      '</animateMotion></circle></svg>',
+    ].join(''));
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const paths = Array.from(template.content.querySelectorAll('mpath'));
+    expect(paths.map((p) => p.getAttribute('href') ?? p.getAttribute('xlink:href'))).toEqual(['#轨迹', '#p']);
+  });
+
   it('保留安全的 set / animateMotion 节点', () => {
     const rendered = [
       '<svg viewBox="0 0 100 50">',

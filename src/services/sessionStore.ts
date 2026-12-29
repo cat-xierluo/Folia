@@ -2,8 +2,35 @@ import type { SessionState, PersistedSession, Tab } from '../types/session';
 import { DRAFT_PERSIST_MAX_BYTES } from '../types/session';
 
 export const SESSION_STORAGE_KEY = 'folia.session.v1';
+const WINDOW_PREFIX = SESSION_STORAGE_KEY + '.window.';
 
-/** 会话 JSON 序列化后占用 localStorage 的硬预算（2MB）。超预算时从最大 tab 起降级。ISS-198。 */
+function sessionKey(label: string): string {
+  return label === 'main' ? SESSION_STORAGE_KEY : WINDOW_PREFIX + label;
+}
+
+export function savedWindowLabels(): string[] {
+  const labels: string[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(WINDOW_PREFIX + 'tab-window-')) labels.push(key.slice(WINDOW_PREFIX.length));
+    }
+  } catch {
+    // 存储不可用时不尝试回收。
+  }
+  return labels;
+}
+
+/** 回收前后核对原串，避免误删已复用该 label 的另一窗口快照。 */
+export function storedSnapshot(label: string): string | null {
+  try {
+    return localStorage.getItem(sessionKey(label));
+  } catch {
+    return null;
+  }
+}
+
+/** 沿用 ISS-198 的会话 JSON 长度预算，以 UTF-16 码元计。实际 localStorage 配额另由写入结果判定。 */
 export const SESSION_PERSIST_MAX_BYTES = 2 * 1024 * 1024;
 
 function emptySession(): SessionState {
@@ -22,17 +49,28 @@ function isPersistedSession(value: unknown): value is PersistedSession {
 }
 
 /** 读取持久化会话；无存储 / 损坏 / 版本不匹配时返回空会话，绝不抛异常。 */
-export function loadSession(): SessionState {
+export function loadSession(label = 'main'): SessionState {
   try {
-    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    const raw = storedSnapshot(label);
     if (!raw) return emptySession();
     const parsed: unknown = JSON.parse(raw);
     if (!isPersistedSession(parsed)) return emptySession();
     return {
-      // 补 isPlaceholder 默认值，防旧版数据（无该字段）恢复后 undefined 传播（M-1）。
-      tabs: parsed.tabs.map((t) => ({ ...t, isPlaceholder: t.isPlaceholder ?? false })) as Tab[],
+      // 单个损坏条目不能拖累其余有效草稿。旧版本可能没有保存基线。
+      tabs: parsed.tabs.filter((tab) => typeof tab?.id === 'string' && typeof tab.file?.path === 'string'
+        && typeof tab.file.name === 'string' && typeof tab.file.content === 'string').map((tab) => {
+        if (typeof tab.file.lastSavedContent !== 'string') {
+          tab.file.lastSavedContent = tab.file.dirty ? '' : tab.file.content;
+        }
+        // 旧版会话剥离了 DOCX 预览，却仍把它标成可直接恢复。重启时也允许失效路径重试一次。
+        const needsDocx = tab.file.fileType === 'docx' && tab.file.docxHtml === undefined;
+        const restored = { ...tab, isPlaceholder: tab.isPlaceholder ?? false };
+        if (needsDocx) restored.draftPersisted = false;
+        if (!restored.draftPersisted && !tab.file.content && tab.file.path) delete restored.pathInvalid;
+        return restored;
+      }),
       activeTabId: parsed.activeTabId,
-      recentFiles: parsed.recentFiles,
+      recentFiles: parsed.recentFiles.filter((item) => typeof item?.path === 'string' && typeof item.name === 'string'),
     };
   } catch {
     return emptySession();
@@ -46,83 +84,108 @@ function omitDocxHtml(file: Tab['file']): Tab['file'] {
   return clone;
 }
 
-/** 降级 tab 的持久化形态：draftPersisted=false，内容清空只存 path，磁盘内容激活时可重读/重转。 */
-function degradeTab(tab: Tab): Tab {
-  return {
-    ...tab,
-    draftPersisted: false,
-    // lastSavedContent 按字节计通常与 content 同规模，双份存储是配额超限主因之一；
-    // 清空后重启 dirty 由重读路径按磁盘内容重算，不误标。
-    file: { ...tab.file, content: '', lastSavedContent: '' },
-  };
+// 只有干净且路径有效的标签可以从磁盘重建。无路径的旧草稿未必标过 dirty。
+function canReload(tab: Tab): boolean {
+  return Boolean(tab.file.path) && !tab.pathInvalid && !tab.file.dirty;
 }
 
-/**
- * 把会话转为可持久化结构，控制总占用预算（ISS-198）：
- * - docxHtml 一律剥离（docx 激活时从磁盘重转，见 AppLayout 重读路径）；
- * - 单 tab 草稿 > DRAFT_PERSIST_MAX_BYTES（256KB）降级为只存 path（既有 ISS-159 规则）；
- * - 整体仍超出 SESSION_PERSIST_MAX_BYTES（2MB）时，从内容最大的 tab 起逐个降级，
- *   直到收进预算或无可降级。
- *
- * 注意：清空 lastSavedContent 后重启，重读路径整体替换 file（openPath 返回
- * dirty=false），不会出现「把空草稿保存覆盖磁盘」的窗口——saveDirtyTabById
- * 只在用户显式确认后调用，且降级 tab 激活即触发重读。
- */
-function toPersisted(session: SessionState): PersistedSession {
-  const tabs: Tab[] = session.tabs.map((tab) => {
-    // docx 转出的 HTML 可达数百 KB~数 MB，仅预览用且激活时可从磁盘重转，不进入持久化。
-    const fileWithoutDocxHtml = omitDocxHtml(tab.file);
-    // 单 tab 草稿 > DRAFT_PERSIST_MAX_BYTES（256KB）降级为只存 path（ISS-159 规则）。
-    // lastSavedContent 与 content 同规模，双份存储是配额超限主因之一，一并清空——
-    // 重启激活时从磁盘重读并整体替换 file，dirty 按磁盘内容重算，不误标。
-    if (fileWithoutDocxHtml.content.length > DRAFT_PERSIST_MAX_BYTES) {
-      return degradeTab({ ...tab, file: fileWithoutDocxHtml });
-    }
-    return { ...tab, file: fileWithoutDocxHtml };
+function degradeTab(tab: Tab): Tab {
+  return { ...tab, draftPersisted: false, file: { ...tab.file, content: '', lastSavedContent: '' } };
+}
+
+function textSize(tab: Tab): number {
+  return tab.file.content.length + tab.file.lastSavedContent.length;
+}
+
+function serializeSession(session: SessionState): string | null {
+  const tabs = session.tabs.map((tab) => {
+    const copy = { ...tab, file: omitDocxHtml(tab.file) };
+    if (tab.file.fileType === 'docx' && tab.file.path) return degradeTab(copy);
+    if (canReload(tab) && tab.file.content.length > DRAFT_PERSIST_MAX_BYTES) return degradeTab(copy);
+    return copy;
   });
 
+  // 超大未保存正文已必然超限，避免每次停顿都在主线程构造多 MB 的无用 JSON。
+  if (tabs.reduce((sum, tab) => sum + (canReload(tab) ? 0 : textSize(tab)), 0) > SESSION_PERSIST_MAX_BYTES) {
+    return null;
+  }
   const persisted: PersistedSession = {
     version: 1,
     activeTabId: session.activeTabId,
     recentFiles: session.recentFiles,
     tabs,
   };
+  const raw = JSON.stringify(persisted);
+  if (raw.length <= SESSION_PERSIST_MAX_BYTES) return raw;
 
-  // 预算超限：按可降级字节数降序逐个降级（内容从磁盘 path 可重读，不丢数据）。
-  // 降级原地改写 tabs（persisted.tabs 同引用），每轮重新序列化复查预算。
-  if (JSON.stringify(persisted).length > SESSION_PERSIST_MAX_BYTES) {
-    const ordered = tabs
-      .map((tab, index) => ({ tab, index }))
-      .filter(({ tab }) => tab.draftPersisted && tab.file.content.length + (tab.file.lastSavedContent?.length ?? 0) > 0)
-      .sort((a, b) =>
-        (b.tab.file.content.length + (b.tab.file.lastSavedContent?.length ?? 0))
-        - (a.tab.file.content.length + (a.tab.file.lastSavedContent?.length ?? 0)),
-      );
-    for (const { index } of ordered) {
-      tabs[index] = degradeTab(tabs[index]);
-      if (JSON.stringify(persisted).length <= SESSION_PERSIST_MAX_BYTES) break;
-    }
+  // 每次只计算被降级标签的实际 JSON 长度差（包括转义字符），避免逐轮序列化整份会话。
+  const candidates = tabs
+    .map((tab, index) => ({ tab, index }))
+    .filter(({ tab }) => canReload(tab) && textSize(tab) > 0)
+    .sort((a, b) => textSize(b.tab) - textSize(a.tab));
+  let length = raw.length;
+  for (const { tab, index } of candidates) {
+    tabs[index] = degradeTab(tab);
+    length -= JSON.stringify(tab).length - JSON.stringify(tabs[index]).length;
+    if (length <= SESSION_PERSIST_MAX_BYTES) return JSON.stringify(persisted);
   }
-  return persisted;
+  return null;
 }
 
-/**
- * 写入会话；预算降级仍写不下（存储配额用尽 / 隐私模式）时降级为仅内存。
- * 返回是否成功落盘——失败由调用方经 sessionPersistFailed 提示用户（ISS-198）。
- */
-export function saveSession(session: SessionState): boolean {
+// 总预算不足时，大草稿沿用相同标签、相同文件的上次备份，其他标签仍可更新。
+// 没有旧副本就跳过该大草稿，绝不能用空白文件冒充已备份。调用方始终收到失败。
+function partialSnapshot(session: SessionState, previous: SessionState): string | null {
+  if (session.tabs.length < 2) return null;
+  const backups = new Map(previous.tabs.map((tab) => [tab.id, tab]));
+  const candidates = session.tabs.filter((tab) => !canReload(tab) && textSize(tab) > 0)
+    .sort((a, b) => textSize(b) - textSize(a));
+  let tabs = session.tabs;
+  for (const tab of candidates) {
+    const old = backups.get(tab.id);
+    if (old && old.file.path === tab.file.path) {
+      if (textSize(old) >= textSize(tab)) continue;
+      tabs = tabs.map((t) => t === tab ? old : t);
+    } else {
+      tabs = tabs.filter((t) => t !== tab);
+    }
+    if (!tabs.length) return null;
+    const activeTabId = tabs.some((t) => t.id === session.activeTabId) ? session.activeTabId : tabs[0].id;
+    const raw = serializeSession({ ...session, tabs, activeTabId });
+    if (raw !== null) return raw;
+  }
+  return null;
+}
+
+/** 仅在全部标签可恢复时返回 true。写入失败保留上次快照，由状态栏提示。 */
+export function saveSession(session: SessionState, label = 'main'): boolean {
   try {
-    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(toPersisted(session)));
-    return true;
+    const raw = serializeSession(session);
+    if (raw !== null) {
+      try {
+        localStorage.setItem(sessionKey(label), raw);
+      } catch (error) {
+        // 多个窗口共用浏览器配额，实际余量可能低于单份快照的预算。
+        // 只压缩能从磁盘恢复的干净标签，保留所有未保存文本再试一次。
+        if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') return false;
+        const tabs = session.tabs.map((tab) => canReload(tab) ? degradeTab(tab) : tab);
+        const compact = serializeSession({ ...session, tabs });
+        if (compact === null || compact.length >= raw.length) return false;
+        localStorage.setItem(sessionKey(label), compact);
+      }
+      return true;
+    }
+    const partial = partialSnapshot(session, loadSession(label));
+    if (partial !== null) localStorage.setItem(sessionKey(label), partial);
+    return false;
   } catch {
-    // 降级仅内存。
     return false;
   }
 }
 
-export function clearSession(): void {
+export function clearSession(label = 'main', expected?: string): void {
   try {
-    localStorage.removeItem(SESSION_STORAGE_KEY);
+    if (expected !== undefined && storedSnapshot(label) !== expected) return;
+    localStorage.removeItem(sessionKey(label));
   } catch {
     // 忽略。
   }

@@ -1,8 +1,10 @@
 import { diagnosticLog } from '../services/diagnosticLog';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
+import { flushSync } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { createEmptyFile, type TocItem, type OpenedFile } from '../types/document';
+import type { Tab } from '../types/session';
 import type { EditorHistoryApi } from '../types/editor';
 import {
   bindRenderedTocHeadings,
@@ -36,6 +38,7 @@ import { isSuspiciousEmptyReload } from '../services/reloadGuard';
 import type { HtmlTableBlock } from '../services/htmlTableBlockService';
 import { ImageAssetStoreProvider } from '../context/ImageAssetStoreProvider';
 import { ImageAssetStore } from '../services/imageAssetService';
+import { hasPendingManagedImage } from '../services/markdownImagePathNormalizer';
 import {
   persistPendingImageAssets,
   replaceBlobUrlsWithRelativePaths,
@@ -58,7 +61,13 @@ import { ConfirmCloseDialog, type ConfirmCloseResult } from '../components/Confi
 import { SettingsPage } from '../components/SettingsPage';
 import type { SourceHeadingScrollRequest } from '../components/EditorPane';
 import { useSession } from '../hooks/useSession';
-import { detectCurrentWindowLabel } from '../services/tabWindowService';
+import { detectCurrentWindowLabel, requestMergeBack } from '../services/tabWindowService';
+
+// 旧版降级会话可能同时带 dirty 与空占位内容。未读回正文时，任何保存入口都不能写它。
+function needsFileRead(tab: Tab | undefined): boolean {
+  return !!tab && !tab.draftPersisted && !!tab.file.path && !tab.file.content
+    && !(tab.file.fileType === 'docx' && tab.file.docxHtml !== undefined);
+}
 
 const MAIN_PANE_MIN_WIDTH = 480;
 const RIGHT_PANEL_MIN_WIDTH = 360;
@@ -250,13 +259,30 @@ export function AppLayout() {
       tocRefreshTimerRef.current = null;
     }
   }, []);
-  const session = useSession(restorePreviousSession);
+  // 图片字节归当前窗口所有。跨窗口发送前先接收尚未上报的正文，再检查实际引用。
+  const imageAssetStore = useMemo(() => new ImageAssetStore(), []);
+  const sessionTabsRef = useRef<Tab[]>([]);
+  const flushInputRef = useRef<(() => void) | null>(null);
+  const prepareTransfer = useCallback((id: string) => {
+    flushInputRef.current?.();
+    const file = sessionTabsRef.current.find((tab) => tab.id === id)?.file;
+    if (!file) return false;
+    if (!file.content.includes('blob:') || !imageAssetStore.list().some(
+      (asset) => asset.objectUrl && file.content.includes(asset.objectUrl),
+    )) return true;
+    void import('@tauri-apps/plugin-dialog')
+      .then(({ message }) => message(t('imageTransferRequiresSave'), { kind: 'warning' }))
+      .catch(() => {});
+    return false;
+  }, [imageAssetStore, t]);
+  const session = useSession(restorePreviousSession, prepareTransfer);
   const {
     activeFile: file,
     activeTab,
-    tabs,
     openInNewTab,
     closeTab,
+    prepareWindowClose,
+    cancelWindowClose,
     activeTabId,
     updateFile,
     replaceFileIfUnchanged,
@@ -269,12 +295,21 @@ export function AppLayout() {
   useEffect(() => {
     activeTabIdRef.current = activeTabId;
   }, [activeTabId]);
-  const sessionTabsRef = useRef(session.tabs);
+  useEffect(() => {
+    // 先接收 Vditor 尚未上报的编辑，再由 useSession 写入快照。
+    const flush = () => flushInputRef.current?.();
+    window.addEventListener('pagehide', flush, true);
+    window.addEventListener('beforeunload', flush, true);
+    return () => {
+      window.removeEventListener('pagehide', flush, true);
+      window.removeEventListener('beforeunload', flush, true);
+    };
+  }, []);
   const externalSaveConflictsRef = useRef(new Map<string, string>());
   const pendingExternalChangesRef = useRef(new Set<string>());
   const [externalChangeBlocked, setExternalChangeBlocked] = useState(false);
   const externalChangeBlockedRef = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     sessionTabsRef.current = session.tabs;
   }, [session.tabs]);
   // Issue #68：保存确认对话框挂载状态。resolve 由 confirmCloseDirty 触发——
@@ -297,23 +332,16 @@ export function AppLayout() {
     [],
   );
 
-  // DEC-119 决策 7 / ISS-179 Phase 3：共享图片资产 store。
-  // 在 AppLayout 内创建并注入 Provider，使 handleSave 也能访问（Provider 是
-  // 本组件渲染的子树，useContext 在本层拿不到）。pending 图片在保存时落盘。
-  const imageAssetStore = useMemo(() => new ImageAssetStore(), []);
-
   // ISS-164：从其他窗口拖到本窗口 tab bar 的 merge-back 请求。
   // 本窗口作为目标，emit tab:drop-requested 信号回源；源窗口 useSession 监听后
   // 会主动调用 mergeBackTab（携带完整 tab 数据），目标再 receiveTab。
   const handleMergeBackDrop = useCallback((payload: TabDragPayload) => {
     if (payload.sourceLabel === windowLabel) return;
-    void import('../services/tabWindowService').then(({ requestMergeBack }) => {
-      void requestMergeBack({
-        tabId: payload.tabId,
-        sourceLabel: payload.sourceLabel,
-        targetLabel: windowLabel,
-        dirty: payload.dirty,
-      });
+    void requestMergeBack({
+      tabId: payload.tabId,
+      sourceLabel: payload.sourceLabel,
+      targetLabel: windowLabel,
+      dirty: payload.dirty,
     });
   }, [windowLabel]);
 
@@ -390,6 +418,7 @@ export function AppLayout() {
   // 不会造成级联渲染。
   if (lastTocTabId !== activeTabId) {
     setLastTocTabId(activeTabId);
+    setSourceHeadingScrollRequest(undefined);
     setToc(activeTab?.file.fileType === 'docx' ? [] : extractMarkdownToc(activeTab?.file.content ?? ''));
   }
 
@@ -485,6 +514,7 @@ export function AppLayout() {
     let cancelled = false;
     let rafId = 0;
     let attempts = 0;
+    let stableFrames = 0;
 
     const tryRestore = () => {
       if (cancelled) return;
@@ -507,10 +537,12 @@ export function AppLayout() {
         }
         return;
       }
-      scroller.scrollTop = targetTop;
-      // 检查是否生效。内容尚未渲染到足够 scrollHeight 时 scrollTop 会被钳制在
-      // maxScroll 以下，需重试直到内容渲染完成。
-      if (Math.abs(scroller.scrollTop - targetTop) <= SCROLL_RESTORE_TOLERANCE_PX) {
+      // CodeMirror 先按估计行高布局，下一帧实测后会自动修正滚动锚点。
+      // 同一帧赋值后马上回读无法证明恢复成功，需在后续帧验证已经稳定。
+      if (Math.abs(scroller.scrollTop - targetTop) > SCROLL_RESTORE_TOLERANCE_PX) {
+        scroller.scrollTop = targetTop;
+        stableFrames = 0;
+      } else if (++stableFrames >= 2) {
         suppressScrollSaveRef.current = false;
         return;
       }
@@ -569,10 +601,9 @@ export function AppLayout() {
       return;
     }
     try {
-      const [{ message }, { getSettings }, { translate }] = await Promise.all([
+      const [{ message }, { getSettings }] = await Promise.all([
         import('@tauri-apps/plugin-dialog'),
         import('../services/settingsService'),
-        import('../services/i18n'),
       ]);
       const locale = getSettings().locale;
       const detail = error instanceof Error ? error.message : String(error);
@@ -607,125 +638,87 @@ export function AppLayout() {
     setHtmlPresentationVisible(false);
   }, [settings.defaultEncoding, cancelPendingTocRefresh, openInNewTab, notifyIoError]);
 
-  const handleSave = useCallback(async () => {
-    if (file.fileType === 'docx') return;
-    const { saveFile } = await import('../services/fileService');
-    // DEC-119 决策 7 / ISS-179 Phase 3：保存前把 pending 图片落盘到
-    // <doc>.assets/ 并把 content 里的 blob: 替换为相对路径，否则重启后
-    // blob: 失效、图片永久丢失。无 pending 或非 Tauri 时为快路径（空操作）。
-    let fileToSave = file;
-    if (file.path) {
-      // ISS-196：只落盘当前文档 content 引用的资产，避免把其它 tab 的
-      // pending 图片写进本文档目录（跨 tab 污染 / 数据丢失）。
-      const { replacements, failures } = await persistPendingImageAssets(imageAssetStore, file.path, file.content);
-      if (failures.length > 0) {
-        console.error('[Folia] 部分图片落盘失败:', failures);
-      }
-      if (replacements.length > 0) {
-        const nextContent = replaceBlobUrlsWithRelativePaths(file.content, replacements);
-        fileToSave = { ...file, content: nextContent };
-      }
-    }
+  const prepareContent = useCallback(async (snapshot: OpenedFile, path: string) => {
+    const { replacements, failures } = await persistPendingImageAssets(imageAssetStore, path, snapshot.content);
+    if (failures.length > 0) throw new Error(t('imageSaveFailed', { count: failures.length }));
+    const content = replaceBlobUrlsWithRelativePaths(snapshot.content, replacements);
+    if (hasPendingManagedImage(content)) throw new Error(t('imageDraftMissing'));
+    return content;
+  }, [imageAssetStore, t]);
+
+  // 保存、另存为和关闭确认共用同一流程。选好目标路径后再准备图片，只提交一次正文。
+  const saveTab = useCallback(async (target: Tab, saveAs = false): Promise<boolean> => {
+    const { file: snapshot, id } = target;
+    if (snapshot.fileType === 'docx' || needsFileRead(target)) return false;
     try {
-      const updated = await saveFile(fileToSave);
-      if (externalSaveConflictsRef.current.get(activeTabId) === file.path) {
-        externalSaveConflictsRef.current.delete(activeTabId);
-        pendingExternalChangesRef.current.delete(activeTabId);
-        if (activeTabIdRef.current === activeTabId) {
+      const { saveFile, saveFileAs } = await import('../services/fileService');
+      const write = saveAs || target.pathInvalid ? saveFileAs : saveFile;
+      const isCurrent = () => {
+        // 原生写入返回时可能有尚未经过 Vditor 防抖的输入。切换路径会重建编辑器，
+        // 必须先上报这些输入，否则旧结果会把编辑器和修改标记一起重置。
+        if (activeTabIdRef.current === id) flushInputRef.current?.();
+        return sessionTabsRef.current.find((tab) => tab.id === id)?.file === snapshot;
+      };
+      const updated = await write(snapshot, async (path) => {
+        if (!isCurrent()) return null;
+        const content = await prepareContent(snapshot, path);
+        return isCurrent() ? content : null;
+      });
+      if (updated === snapshot || !updated.path) return false;
+      // 等待对话框或写盘期间若又发生编辑，不用旧结果清除新草稿、解除冲突或关闭标签。
+      if (!isCurrent()) return false;
+      if (externalSaveConflictsRef.current.get(id) === snapshot.path) {
+        externalSaveConflictsRef.current.delete(id);
+        pendingExternalChangesRef.current.delete(id);
+        if (activeTabIdRef.current === id) {
           externalChangeBlockedRef.current = false;
           setExternalChangeBlocked(false);
         }
       }
-      replaceFileIfUnchanged(activeTabId, file, updated);
-      if (updated.path) setLastOpenedPath(updated.path);
+      flushSync(() => replaceFileIfUnchanged(id, snapshot, updated));
+      setLastOpenedPath(updated.path);
+      return true;
     } catch (error) {
-      // ISS-200:保存失败(磁盘满/权限/文件被移走)兜底提示,不再静默。
       await notifyIoError('save', error);
+      return false;
     }
-  }, [file, activeTabId, replaceFileIfUnchanged, imageAssetStore, notifyIoError]);
+  }, [prepareContent, replaceFileIfUnchanged, notifyIoError]);
 
-  const handleSaveAs = useCallback(async () => {
-    if (file.fileType === 'docx') return;
-    try {
-      const { saveFileAs } = await import('../services/fileService');
-      const updated = await saveFileAs(file);
-      replaceFileIfUnchanged(activeTabId, file, updated);
-      if (updated.path) setLastOpenedPath(updated.path);
-    // DEC-119 决策 7：另存为到新路径后，把 pending 图片落盘到新路径的
-    // <doc>.assets/ 并更新 content。saveFileAs 已写入旧 content，这里
-    // 落盘后再写一次（含相对路径的 content）。
-    if (updated.path) {
-      const { replacements, failures } = await persistPendingImageAssets(imageAssetStore, updated.path, updated.content);
-      if (failures.length > 0) {
-        console.error('[Folia] 部分图片落盘失败:', failures);
-      }
-      if (replacements.length > 0) {
-        const nextContent = replaceBlobUrlsWithRelativePaths(updated.content, replacements);
-        // ISS-201：二次写入走受控 Rust 命令，不再依赖 fs 插件。
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('write_opened_document', { path: updated.path, content: nextContent });
-        const rewritten = { ...updated, content: nextContent, lastSavedContent: nextContent };
-        replaceFileIfUnchanged(activeTabId, updated, rewritten);
-      }
-    }
-    } catch (error) {
-      // ISS-200 review MINOR-3:另存为失败(路径不可写/磁盘满)兜底提示,
-      // 与 handleSave 同语义,不再 unhandled rejection。
-      await notifyIoError('save', error);
-    }
-  }, [file, activeTabId, replaceFileIfUnchanged, imageAssetStore, notifyIoError]);
-
-  // Issue #68：按 tabId 落盘指定标签（退出 / 关闭确认循环里用于保存非 active 标签）。
-  // 复用 saveFile 底层写盘 + 图片落盘逻辑，但不依赖 active 状态——直接从 session.tabs
-  // 取出该 tab 的 file 处理。保存成功后该 tab 会立即被关闭，故无需更新 dirty 标志。
-  // docx 不可写（write_opened_document 拒绝 docx），直接跳过。
-  //
-  // 当目标文件无 path（未保存过的新文件）时，saveFile → saveFileAs 会弹原生保存
-  // 对话框。若用户在该对话框里取消，saveFileAs 返回原 file（path 仍为空）——此时
-  // 抛错让上层 try/catch 终止关闭，避免「选了保存但实际没存」导致内容丢失。
+  const saveCurrent = useCallback((saveAs: boolean) => {
+    flushInputRef.current?.();
+    const target = sessionTabsRef.current.find((tab) => tab.id === activeTabId);
+    return target ? saveTab(target, saveAs) : Promise.resolve(false);
+  }, [activeTabId, saveTab]);
+  const handleSave = useCallback(() => saveCurrent(false), [saveCurrent]);
+  const handleSaveAs = useCallback(() => saveCurrent(true), [saveCurrent]);
   const saveDirtyTabById = useCallback(async (tabId: string) => {
-    const target = tabs.find((t) => t.id === tabId);
-    if (!target) return;
-    const targetFile = target.file;
-    if (targetFile.fileType === 'docx') return;
-    const { saveFile } = await import('../services/fileService');
-    let fileToSave = targetFile;
-    if (targetFile.path) {
-      // ISS-196：同 handleSave，仅落盘该 tab 正文引用的资产。
-      const { replacements, failures } = await persistPendingImageAssets(imageAssetStore, targetFile.path, targetFile.content);
-      if (failures.length > 0) {
-        console.error('[Folia] 部分图片落盘失败:', failures);
-      }
-      if (replacements.length > 0) {
-        const nextContent = replaceBlobUrlsWithRelativePaths(targetFile.content, replacements);
-        fileToSave = { ...targetFile, content: nextContent };
-      }
-    }
-    const saved = await saveFile(fileToSave);
-    if (!saved.path) {
-      throw new Error('save cancelled by user');
-    }
-  }, [tabs, imageAssetStore]);
+    const target = sessionTabsRef.current.find((tab) => tab.id === tabId);
+    if (!target) return false;
+    return !target.file.dirty || saveTab(target);
+  }, [saveTab]);
 
   const handleExportWord = useCallback(async () => {
-    if (!file.path || file.fileType === 'docx') return;
+    flushInputRef.current?.();
+    const target = sessionTabsRef.current.find((tab) => tab.id === activeTabId);
+    if (!target?.file.path || target.file.fileType === 'docx' || needsFileRead(target)) return;
+    const snapshot = target.file;
     try {
       const { exportToWord } = await import('../services/wordExportService');
-      await exportToWord(file.content, file.name, getExportPresetConfig(), file.path);
+      await exportToWord(snapshot.content, snapshot.name, getExportPresetConfig(), snapshot.path);
     } catch (e) {
       // ISS-201 review MAJOR-3:导出失败(非 .docx 扩展名/磁盘满/权限)不再
       // 静默吞掉,与保存链同语义弹原生提示。
       console.error('Export failed:', e);
       await notifyIoError('export', e);
     }
-  }, [file, notifyIoError]);
+  }, [activeTabId, notifyIoError]);
 
-  const handleContentChange = useCallback((value: string) => {
+  const handleContentChange = useCallback((value: string, fromInput = false) => {
     // ISS-189：抑制窗口期内的 onChange（程序性 setValue 后的 input/markdownUpdated
     // 防抖回调）直接吞掉，不更新 content / dirty。窗口期外的「真正用户编辑」走原路径。
-    if (activeTabIdRef.current !== activeTabId || isSuppressed()) return;
+    if (activeTabIdRef.current !== activeTabId || (!fromInput && isSuppressed())) return;
     diagnosticLog.record('editor-input', { tabId: activeTabId });
-    updateFile(activeTabId, (prev) => ({
+    updateFile(activeTabId, (prev) => prev.content === value ? prev : ({
       ...prev,
       content: value,
       dirty: value !== prev.lastSavedContent,
@@ -740,7 +733,10 @@ export function AppLayout() {
     }, TOC_REFRESH_DEBOUNCE_MS);
   }, [activeTabId, updateFile]);
 
+  const handleUserInput = useCallback((value: string) => handleContentChange(value, true), [handleContentChange]);
+
   const handleToggleEditorMode = useCallback(() => {
+    flushInputRef.current?.();
     if (file.fileType === 'docx') return;
     setHtmlPresentationVisible(false);
     updateActiveTabMeta({ editorMode: editorMode === 'source' ? 'wysiwyg' : 'source' });
@@ -930,19 +926,22 @@ export function AppLayout() {
     const handler = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
-      if (e.key === 'o' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleOpen(); return; }
-      if (e.key === 's' && e.shiftKey && !e.altKey) { e.preventDefault(); handleSaveAs(); return; }
-      if (e.key === 's' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleSave(); return; }
-      if (e.key === 'e' && e.shiftKey && !e.altKey) { e.preventDefault(); handleExportWord(); return; }
-      if (e.key === 's' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleEditorMode(); return; }
-      if (e.key === 'p' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWordPreview(); return; }
-      if (e.key === 'm' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWechatPreview(); return; }
-      if (e.key === 'w' && !e.shiftKey && !e.altKey) {
+      // Shift 或大写锁定可能让 KeyboardEvent.key 返回大写字母。
+      const key = e.key.toLowerCase();
+      if (key === 'o' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleOpen(); return; }
+      if (key === 's' && e.shiftKey && !e.altKey) { e.preventDefault(); handleSaveAs(); return; }
+      if (key === 's' && !e.shiftKey && !e.altKey) { e.preventDefault(); handleSave(); return; }
+      if (key === 'e' && e.shiftKey && !e.altKey) { e.preventDefault(); handleExportWord(); return; }
+      if (key === 's' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleEditorMode(); return; }
+      if (key === 'p' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWordPreview(); return; }
+      if (key === 'm' && e.altKey && !e.shiftKey) { e.preventDefault(); handleToggleWechatPreview(); return; }
+      if (key === 'w' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
+        flushInputRef.current?.();
         void closeTab(activeTabId, { confirmDirty: confirmCloseDirty, onSave: saveDirtyTabById });
         return;
       }
-      if (e.key === ',' && !e.shiftKey && !e.altKey) {
+      if (key === ',' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         // ISS-180 闭合：SettingsPage 外壳已静态导入，可直接打开。同时
         // 预热 7 个非默认 section chunk，让后续切换 tab 零等待。
@@ -1071,21 +1070,29 @@ export function AppLayout() {
         if (closingRef.current) return;
         closingRef.current = true;
         try {
-          const dirtyTabs = tabs.filter((t) => t.file.dirty);
+          flushInputRef.current?.();
+          const dirtyTabs = sessionTabsRef.current.filter((t) => t.file.dirty);
+          const discarded = new Map<string, OpenedFile>();
           for (const tab of dirtyTabs) {
             const result = await confirmCloseDirty(tab.file.name);
             if (result === 'cancel') {
               closingRef.current = false;
               return; // 用户取消，保持窗口打开。
             }
-            if (result === 'save') {
-              await saveDirtyTabById(tab.id);
+            if (result === 'save' && !(await saveDirtyTabById(tab.id))) {
+              closingRef.current = false;
+              return;
             }
-            // 'discard' → 不保存，继续下一个。
+            if (result === 'discard') discarded.set(tab.id, tab.file);
           }
-          // 全部处理完毕（或无 dirty）：真正关闭窗口。
+          flushInputRef.current?.();
+          if (!prepareWindowClose(discarded)) {
+            closingRef.current = false;
+            return;
+          }
           await invoke('confirm_close');
         } catch (error) {
+          cancelWindowClose();
           console.warn('confirm-close flow failed:', error);
           closingRef.current = false;
         }
@@ -1104,7 +1111,7 @@ export function AppLayout() {
       cancelled = true;
       unlisten?.();
     };
-  }, [isTauriRuntime, windowLabel, tabs, confirmCloseDirty, saveDirtyTabById]);
+  }, [isTauriRuntime, windowLabel, confirmCloseDirty, saveDirtyTabById, prepareWindowClose, cancelWindowClose]);
 
   useEffect(() => {
     // 已恢复/主动打开过文档后，关闭最后一个标签不能再次触发旧单文件兜底。
@@ -1408,28 +1415,18 @@ export function AppLayout() {
     }
   }, [session.tabs, settings.defaultEncoding, replaceFileIfUnchanged, notifyIoError]);
 
-  // 大文件降级 tab（draftPersisted=false 且 content 被清空）：激活时从磁盘重读内容，
-  // 修复降级重启后空白编辑器。失败（文件被删/移）标记 pathInvalid 并提示另存为（ISS-42）。
-  // docx 降级 tab（ISS-198：docxHtml 不再持久化）走同一路径重转 docx→HTML。
-  // reloading 由 activeTab 派生（draftPersisted=false + content 空 = 重读中），避免 effect 内 set state。
+  // 降级标签只在激活时读盘。失败后停止重试；空文件也是一次成功恢复。
   const { markPathInvalid } = session;
+  const reloading = needsFileRead(activeTab) && !activeTab?.pathInvalid;
   useEffect(() => {
-    if (!activeTab || activeTab.draftPersisted) return;
-    if (!activeTab.file.path || activeTab.file.content) return;
-    if (activeTab.file.fileType === 'docx' && activeTab.file.docxHtml) return;
+    if (!reloading) return;
     let cancelled = false;
     void import('../services/fileService')
-      .then(({ openPath }) => openPath(activeTab.file.path, settings.defaultEncoding))
-      .then((opened) => { if (!cancelled) replaceFileIfUnchanged(activeTab.id, activeTab.file, opened); })
-      .catch(() => { if (!cancelled) markPathInvalid(activeTab.id); });
+      .then(({ openPath }) => openPath(file.path, settings.defaultEncoding))
+      .then((opened) => { if (!cancelled) replaceFileIfUnchanged(activeTabId, file, opened); })
+      .catch(() => { if (!cancelled) markPathInvalid(activeTabId); });
     return () => { cancelled = true; };
-  }, [activeTab, settings.defaultEncoding, replaceFileIfUnchanged, markPathInvalid]);
-  const reloading = !!activeTab
-    && !activeTab.pathInvalid
-    && !activeTab.draftPersisted
-    && !!activeTab.file.path
-    && !activeTab.file.content
-    && !(activeTab.file.fileType === 'docx' && activeTab.file.docxHtml);
+  }, [reloading, activeTabId, file, settings.defaultEncoding, replaceFileIfUnchanged, markPathInvalid]);
 
   // ISS-221 / Issue #151:pathInvalid 期间持续抑制 autosave——重读失败(文件被删 /
   // 暂时性 IO 错误)后 reloading 因派生式含 !pathInvalid 而解除,但 content=''、
@@ -1450,25 +1447,18 @@ export function AppLayout() {
     let cancelled = false;
     const timeout = window.setTimeout(() => {
       if (hasExternalConflict()) return;
-      // ISS-210：autosave 与 handleSave 对齐——先落盘 pending 图片并替换
-      // content 里的 blob: 引用，否则自动保存会把死链 blob: URL 写进磁盘
-      // 文件（重启后图片永久丢失），直到用户手动保存才修复。
-      const persistStep = file.path
-        ? persistPendingImageAssets(imageAssetStore, file.path, file.content).then(({ replacements, failures }) => {
-            if (failures.length > 0) {
-              console.error('[Folia] 部分图片落盘失败:', failures);
-            }
-            return replacements.length > 0
-              ? { ...file, content: replaceBlobUrlsWithRelativePaths(file.content, replacements) }
-              : file;
-          })
-        : Promise.resolve(file);
-      void persistStep
-        .then(async (fileToSave) => {
-          const { saveFile } = await import('../services/fileService');
-          const current = sessionTabsRef.current.find((tab) => tab.id === activeTabId);
-          if (cancelled || hasExternalConflict() || current?.file !== file) return;
-          const updated = await saveFile(fileToSave);
+      const isCurrent = () => !cancelled && !hasExternalConflict()
+        && sessionTabsRef.current.find((tab) => tab.id === activeTabId)?.file === file;
+      void import('../services/fileService')
+        .then(({ saveFile }) => saveFile(file, async (path) => {
+          if (!isCurrent()) return null;
+          const content = await prepareContent(file, path);
+          return isCurrent() ? content : null;
+        }))
+        .then((updated) => {
+          // 切到另一标签只取消尚未开始的写入。已完成的 IO 仍交给原标签的快照比较。
+          if (updated === file || hasExternalConflict()) return;
+          if (activeTabIdRef.current === activeTabId) flushInputRef.current?.();
           replaceFileIfUnchanged(activeTabId, file, updated);
         })
         .catch((e) => console.error('Auto-save failed:', e));
@@ -1477,7 +1467,7 @@ export function AppLayout() {
       cancelled = true;
       window.clearTimeout(timeout);
     };
-  }, [file, activeTabId, settings.autoSave, replaceFileIfUnchanged, reloading, activePathInvalid, imageAssetStore]);
+  }, [file, activeTabId, settings.autoSave, replaceFileIfUnchanged, reloading, activePathInvalid, prepareContent]);
 
   useEffect(() => {
     if (!isTauriRuntime) return;
@@ -1598,7 +1588,13 @@ export function AppLayout() {
     if (editorMode === 'source') return;
 
     const updateActiveHeading = () => {
-      const rootRect = mainContentRef.current?.getBoundingClientRect();
+      // 最后一节短于一屏时，标题不一定能滚到定位线。到底后仍应激活最后一节。
+      const scroller = root && findEditorScroller(root);
+      if (scroller && scroller.scrollTop > 0 && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1) {
+        setActiveTocIndex(toc.length - 1);
+        return;
+      }
+      const rootRect = root?.getBoundingClientRect();
       const anchorTop = (rootRect?.top ?? 0) + 96;
       const headings = resolveTocHeadings();
       let nextActive = 0;
@@ -1649,10 +1645,11 @@ export function AppLayout() {
   ) : editorMode === 'source' ? (
     <Suspense fallback={<div className="editor-pane lazy-pane"><span>源码编辑器加载中</span></div>}>
       <EditorPane
+        key={activeTabId}
         documentId={activeTabId}
         source={file.content}
         autoFocusKey={activeTabId}
-        onChange={handleContentChange}
+        onChange={handleUserInput}
         headingScrollRequest={sourceHeadingScrollRequest}
         onHistoryApiChange={setHistoryApi}
       />
@@ -1667,7 +1664,7 @@ export function AppLayout() {
     </Suspense>
   ) : (
     <Suspense fallback={<div className="wysiwyg-editor-pane lazy-pane"><span>所见即所得编辑器加载中</span></div>}>
-      <WysiwygEditorPane key={activeTabId} documentId={activeTabId} source={file.content} onChange={handleContentChange} onViewComplexTable={handleHtmlTableView} filePath={file.path} onHistoryApiChange={setHistoryApi} />
+      <WysiwygEditorPane key={activeTabId} documentId={activeTabId} source={file.content} onChange={handleContentChange} onUserInput={handleUserInput} flushInputRef={flushInputRef} onViewComplexTable={handleHtmlTableView} filePath={file.path} onHistoryApiChange={setHistoryApi} />
     </Suspense>
   );
 
@@ -1726,10 +1723,13 @@ export function AppLayout() {
             tabs={session.tabs}
             activeTabId={session.activeTabId}
             windowLabel={windowLabel}
-            onSelect={session.switchTab}
+            onSelect={(id) => { flushInputRef.current?.(); session.switchTab(id); }}
             onContextMenu={(id, x, y) => setContextMenu({ tabId: id, x, y })}
-            onClose={(id) => { void session.closeTab(id, { confirmDirty: confirmCloseDirty, onSave: saveDirtyTabById }); }}
-            onNew={() => session.newBlankTab()}
+            onClose={(id) => {
+              flushInputRef.current?.();
+              void session.closeTab(id, { confirmDirty: confirmCloseDirty, onSave: saveDirtyTabById });
+            }}
+            onNew={() => { flushInputRef.current?.(); session.newBlankTab(); }}
             onTearOffViaDrag={isTearOffSupported ? tearOffViaDrag : undefined}
             onMergeBackDrop={isTearOffSupported ? handleMergeBackDrop : undefined}
           />
@@ -1737,7 +1737,7 @@ export function AppLayout() {
         editorMode={editorMode}
         wordPreviewVisible={rightPanelMode === 'word'}
         wechatPreviewVisible={rightPanelMode === 'wechat'}
-        editingDisabled={isDocx}
+        editingDisabled={isDocx || needsFileRead(activeTab)}
         onToggleEditorMode={handleToggleEditorMode}
         onToggleWordPreview={handleToggleWordPreview}
         onToggleWechatPreview={handleToggleWechatPreview}
@@ -1778,6 +1778,8 @@ export function AppLayout() {
             onRemoveRecent={(path) => session.removeRecentFile(path)}
             onClearRecent={() => session.clearRecentFiles()}
           />
+        ) : reloading ? (
+          <div className="editor-pane lazy-pane"><span>{t('reloadingLabel')}</span></div>
         ) : isDocx ? docxPane : (
           <>
             <FloatingToc
@@ -1833,7 +1835,7 @@ export function AppLayout() {
         externalChangeBlocked={externalChangeBlocked}
         onExternalChangeReload={handleExternalChangeReload}
         onExternalChangeDismiss={handleExternalChangeDismiss}
-        onSaveAs={() => { void handleSaveAs(); }}
+        onSaveAs={isDocx || needsFileRead(activeTab) ? undefined : handleSaveAs}
       />
       {contextMenu && (
         <ContextMenu

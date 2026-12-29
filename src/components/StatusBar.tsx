@@ -119,7 +119,7 @@ export function StatusBar({
           hasPath ? { cursor: canCopy ? 'text' : 'default', userSelect: canCopy ? 'text' : 'none' } : undefined
         }
       >
-        {hasPath ? formatDisplayPath(filePath) : t('statusBarNoFile')}
+        {hasPath ? formatDisplayPath(filePath, undefined, settings.statusBarPathStyle) : t('statusBarNoFile')}
       </span>
       {canCopy && (
         <button

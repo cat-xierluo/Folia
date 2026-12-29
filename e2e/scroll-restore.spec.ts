@@ -8,10 +8,10 @@
 import { expect, type Page, test } from '@playwright/test';
 
 /** 生成足够长的 markdown，确保编辑器出现可滚动区域。 */
-function makeLongDoc(lineCount: number): string {
+function makeLongDoc(lineCount: number, label = ''): string {
   const lines: string[] = [];
   for (let i = 1; i <= lineCount; i++) {
-    lines.push(`## 标题 ${i}`, `这是第 ${i} 段的内容，${'测试内容'.repeat(20)}`, '');
+    lines.push(`## ${label}标题 ${i}`, `这是第 ${i} 段的内容，${'测试内容'.repeat(20)}`, '');
   }
   return lines.join('\n');
 }
@@ -124,7 +124,7 @@ test.describe('ISS-112: 滚动位置按文档独立保存与恢复', () => {
 
     // 文档 A
     await page.locator('.cm-content').click();
-    await page.keyboard.insertText(makeLongDoc(100));
+    await page.keyboard.insertText(makeLongDoc(100, '甲篇'));
     await page.waitForTimeout(100);
     await page.locator('.cm-scroller').evaluate((el) => {
       el.scrollTop = 600;
@@ -141,7 +141,7 @@ test.describe('ISS-112: 滚动位置按文档独立保存与恢复', () => {
     await switchToSourceMode(page);
 
     await page.locator('.cm-content').click();
-    await page.keyboard.insertText(makeLongDoc(120));
+    await page.keyboard.insertText(makeLongDoc(120, '乙篇'));
     await page.waitForTimeout(100);
     await page.locator('.cm-scroller').evaluate((el) => {
       el.scrollTop = 900;
@@ -152,12 +152,15 @@ test.describe('ISS-112: 滚动位置按文档独立保存与恢复', () => {
 
     // 切回第一个标签 → 应恢复 A 的位置（约 600），而非 B 的（约 900）
     await page.locator('.tabbar-tab').first().click();
-    await expect(page.locator('.cm-editor')).toBeVisible({ timeout: 5_000 });
-    await page.waitForTimeout(300);
-
-    const restoredA = await page.locator('.cm-scroller').evaluate((el) => el.scrollTop);
-    expect(restoredA).toBeGreaterThan(300);
-    // A 和 B 的恢复位置不应相同（独立保存）
-    expect(Math.abs(restoredA - scrollB)).toBeGreaterThan(100);
+    // 必须等目标正文真正接管编辑器，避免在旧正文上短暂滚到目标位置造成假通过。
+    const expectPosition = async (title: string, expected: number) => {
+      await expect(page.locator('.cm-content')).toContainText(title);
+      await expect.poll(() => page.locator('.cm-scroller').evaluate(
+        (el, position) => Math.abs(el.scrollTop - position), expected,
+      )).toBeLessThan(100);
+    };
+    await expectPosition('甲篇标题', scrollA);
+    await page.locator('.tabbar-tab').last().click();
+    await expectPosition('乙篇标题', scrollB);
   });
 });

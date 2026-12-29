@@ -7,7 +7,8 @@ import { ImageAssetStore } from './imageAssetService';
 
 function useInvokeMock(returnValue: unknown = undefined): ReturnType<typeof vi.fn> {
   coreInvokeMock.invoke.mockReset();
-  coreInvokeMock.invoke.mockResolvedValue(returnValue);
+  coreInvokeMock.invoke.mockImplementation(async (_cmd, { assetRelativePath }) =>
+    returnValue ?? assetRelativePath.split('/').pop());
   return coreInvokeMock.invoke;
 }
 import {
@@ -152,7 +153,7 @@ describe('persistPendingImageAssets', () => {
 
     await persistPendingImageAssets(store, '/work/A.md', contentA);
 
-    // 二次调用 B 文档：即使条目已切到 persisted 态、persistedInto=[A.md]，也要为 B 写盘
+    // 二次调用 B 文档：即使条目已切到 persisted 态、A.md 已记录落盘文件名，也要为 B 写盘
     const result = await persistPendingImageAssets(store, '/work/B.md', contentB);
 
     expect(invokeMock).toHaveBeenCalledTimes(2);
@@ -164,7 +165,7 @@ describe('persistPendingImageAssets', () => {
     expect(result.replacements).toEqual([
       { objectUrl: shared.objectUrl, relativePath: './B.assets/same.png' },
     ]);
-    expect(store.get(shared.hash)?.persistedInto).toEqual(['/work/A.md', '/work/B.md']);
+    expect(Array.from(store.get(shared.hash)!.savedNames!.keys())).toEqual(['/work/A.md', '/work/B.md']);
     // 替换锚点继续可用：objectUrl 不被提前 revoke / 清空
     expect(store.get(shared.hash)?.objectUrl).toBe(shared.objectUrl);
   });
@@ -173,7 +174,7 @@ describe('persistPendingImageAssets', () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
     const invokeMock = useInvokeMock();
     invokeMock
-      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce('a.png')
       .mockRejectedValueOnce(new Error('disk full'));
     const store = new ImageAssetStore();
     const ok = await store.registerPending(new Uint8Array([1]), 'a.png', 'image/png');
@@ -189,40 +190,59 @@ describe('persistPendingImageAssets', () => {
     expect(result.failures[0].error).toBe('disk full');
   });
 
-  it('ISS-211 review MAJOR-1:已 persisted 且本路径已写盘的资产,重插后仍需为重插文档写盘', async () => {
-    // 场景:资产已随 doc.md 落盘 → 用户把它重新粘贴到 doc.md(重插走
-    // insertForMarkdown 直接产出 ./doc.assets/a.png 相对路径,content 中
-    // 已无 blob: 锚点)。再次保存时,重插的这段字节必须真正写盘,
-    // 否则 Markdown 里的相对路径指向一个从未写过的文件(隐性死链)。
+  it('跨文档重插由目标目录分配新名称，同名旧图的原始链接保留', async () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
-
-    const invokeMock = useInvokeMock();
+    const invoke = useInvokeMock('a-2.png');
     const store = new ImageAssetStore();
-    const asset = await store.registerPending(new Uint8Array([4, 4]), 'a.png', 'image/png');
+    const { registerImageAsset } = await import('./mediaInsertionService');
+    const input = { bytes: new Uint8Array([4, 4]), desiredName: 'a.png', mime: 'image/png' };
+    const first = await registerImageAsset(store, input);
+    store.markPersisted(first.asset.hash, '/work/source.md');
+    const old = '![旧图](./doc.assets/a.png)';
+    await persistPendingImageAssets(store, '/work/doc.md', old);
+    expect(invoke).not.toHaveBeenCalled();
+    const again = await registerImageAsset(store, input, { docPath: '/work/doc.md' });
+    const content = old + again.markdown;
+    const { replacements } = await persistPendingImageAssets(store, '/work/doc.md', content);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(replaceBlobUrlsWithRelativePaths(content, replacements)).toBe(old + '![a.png](./doc.assets/a-2.png)');
+  });
 
-    // 第一次保存:正常按 blob: 锚点写盘
-    const content1 = `![](${asset.objectUrl})`;
-    await persistPendingImageAssets(store, '/work/doc.md', content1);
-    expect(invokeMock).toHaveBeenCalledTimes(1);
+  it('图片成功但正文写入中断，重试仍返回替换映射且不重写图片', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
+    const invoke = useInvokeMock();
+    const store = new ImageAssetStore();
+    const asset = await store.registerPending(new Uint8Array([3]), 'a.png', 'image/png');
+    const content = `![截图（待落盘）](${asset.objectUrl})`;
+    await persistPendingImageAssets(store, '/work/一 审.md', content);
+    const retry = await persistPendingImageAssets(store, '/work/一 审.md', content);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith('write_managed_asset', expect.objectContaining({
+      assetRelativePath: '一 审.assets/a.png',
+    }));
+    expect(replaceBlobUrlsWithRelativePaths(content, retry.replacements)).toBe('![截图](./一%20审.assets/a.png)');
+  });
 
-    // 重插场景:资产被撤销后重新粘贴(直接产出 ./doc.assets/a.png 相对
-    // 路径,content 中已无 blob: 锚点);磁盘上 a.png 被用户删除,资产的
-    // persistedInto 需不含 doc.md 才会走补写分支——经「忘掉落盘记录」
-    // 的公开测试钩子重置。
-    store.__forgetPersistedForTests(asset.hash);
-
-    const content2 = '![](./doc.assets/a.png)';
-    await persistPendingImageAssets(store, '/work/doc.md', content2);
-
-    // 修复前:content2 无 blob 锚点 → replacements 空 → 字节永不落盘(死链)
-    expect(invokeMock).toHaveBeenCalledTimes(2);
-    expect(invokeMock).toHaveBeenLastCalledWith('write_managed_asset', {
-      documentPath: '/work/doc.md',
-      assetRelativePath: 'doc.assets/a.png',
-      bytes: [4, 4],
-    });
-    // 重插补写成功后,资产应挂上 doc.md 的 persistedInto 标记
-    expect(store.get(asset.hash)?.persistedInto).toContain('/work/doc.md');
+  it('磁盘重名时使用后端分配的文件名，正文重试和同一文档重插沿用该路径', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
+    const invoke = useInvokeMock('a-2.png');
+    const store = new ImageAssetStore();
+    const asset = await store.registerPending(new Uint8Array([8]), 'a.png', 'image/png');
+    const content = `![](${asset.objectUrl})`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await persistPendingImageAssets(store, '/work/A.md', content);
+      expect(replaceBlobUrlsWithRelativePaths(content, result.replacements)).toBe('![](./A.assets/a-2.png)');
+    }
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const { registerImageAsset } = await import('./mediaInsertionService');
+    const input = { bytes: asset.bytes, desiredName: 'a.png', mime: asset.mime };
+    const again = await registerImageAsset(store, input, { docPath: '/work/A.md' });
+    expect(again.markdown).toBe('![a.png](./A.assets/a-2.png)');
+    invoke.mockResolvedValueOnce('a-3.png');
+    const other = await persistPendingImageAssets(store, '/other/A.md', content);
+    expect(other.replacements[0].relativePath).toBe('./A.assets/a-3.png');
+    expect((await registerImageAsset(store, input, { docPath: '/work/A.md' })).markdown)
+      .toBe('![a.png](./A.assets/a-2.png)');
   });
 
   it('已为本路径写盘过的资产不重复写（幂等快路径）', async () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   sessionReducer,
+  sessionForWindowClose,
   bootstrapSession,
   bootstrapSessionForWindow,
   makeTabFromFile,
@@ -16,6 +17,46 @@ function file(name: string, content = '', dirty = false, path = `/tmp/${name}`) 
 function stateWith(tabs: SessionState['tabs'], activeTabId?: string): SessionState {
   return { tabs, activeTabId: activeTabId ?? tabs[0]?.id ?? '', recentFiles: [] };
 }
+
+describe('窗口关闭确认后的恢复内容', () => {
+  it('两份同 ID 草稿冲突时保留两份，回收的副本不能自动覆盖原路径', () => {
+    const original = makeTabFromFile(file('笔记.md', '主窗口修改', true));
+    const incoming = { ...original, file: { ...original.file, content: '独立窗口修改' } };
+    const action = {
+      type: 'windowClosed' as const, remainingTabIds: [original.id], tabsById: { [original.id]: incoming },
+    };
+    const state = stateWith([original]);
+    const next = sessionReducer(state, action);
+    expect(next.tabs[0]).toBe(original);
+    expect(next.tabs).toHaveLength(2);
+    expect(next.tabs[1].id).not.toBe(original.id);
+    expect(next.tabs[1].file).toMatchObject({ name: '笔记 (2).md', path: '', content: '独立窗口修改', dirty: true });
+    expect(sessionReducer(state, { ...action, tabsById: { [original.id]: original } })).toBe(state);
+  });
+
+  it('未命名草稿和失效路径在放弃后移除，有原文件的只留重读标记', () => {
+    const untitled = makeTabFromFile(file('草稿', '放弃', true, ''));
+    const missing = { ...makeTabFromFile(file('失效.md', '放弃', true)), pathInvalid: true };
+    const named = makeTabFromFile(file('有效.md', '也不恢复', true));
+    const clean = makeTabFromFile(file('干净.md', '不变'));
+    const state = stateWith([untitled, missing, named, clean]);
+    const discarded = new Map(state.tabs.map((tab) => [tab.id, tab.file]));
+    const next = sessionForWindowClose(state, discarded);
+    expect(next?.activeTabId).toBe(named.id);
+    expect(next?.tabs).toEqual([{
+      ...named, draftPersisted: false,
+      file: { ...named.file, content: '', lastSavedContent: '', dirty: false },
+    }, clean]);
+    expect(named.file.content).toBe('也不恢复');
+  });
+
+  it('确认过的文件在关闭前又产生改动时拒绝沿用旧选择', () => {
+    const tab = makeTabFromFile(file('a.md', '新修改', true));
+    const state = stateWith([tab]);
+    expect(sessionForWindowClose(state, new Map())).toBeNull();
+    expect(sessionForWindowClose(state, new Map([[tab.id, { ...tab.file, content: '旧修改' }]]))).toBeNull();
+  });
+});
 
 describe('bootstrapSession', () => {
   it('有 tabs 时保留并修正失效的 activeTabId 到首个', () => {
@@ -440,4 +481,21 @@ it('#179: queued switch followed by old editor input cannot mutate the new activ
   const edited = sessionReducer(switched, { type: 'updateFile', id: b.id, updater: (prev) => ({ ...prev, content: '# B edit' }) });
   expect(edited.tabs[1].file.content).toBe('# B edit');
   expect(edited.tabs[0]).toBe(a);
+});
+
+describe('降级草稿重读与另存恢复', () => {
+  it('空文档也是有效读盘结果，解除降级和失效标志', () => {
+    const tab = { ...makeTabFromFile(file('空白.md')), draftPersisted: false, pathInvalid: true };
+    const result = sessionReducer(stateWith([tab]), {
+      type: 'replaceFileIfUnchanged', id: tab.id, expected: tab.file, file: { ...tab.file },
+    });
+    expect(result.tabs[0].draftPersisted).toBe(true);
+    expect(result.tabs[0].pathInvalid).toBeFalsy();
+  });
+
+  it('重复的失效通知不产生新状态', () => {
+    const tab = { ...makeTabFromFile(file('失效.md')), pathInvalid: true };
+    const state = stateWith([tab]);
+    expect(sessionReducer(state, { type: 'markPathInvalid', id: tab.id })).toBe(state);
+  });
 });

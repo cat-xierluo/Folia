@@ -1,5 +1,6 @@
 import { expect, type Page, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { LOCAL_BETA_CODES } from '../src/services/licenseService';
 
 const bundledAppVersion = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
@@ -54,6 +55,7 @@ async function waitForElementAnimations(page: Page, selector: string): Promise<v
 
 test('default layout shows the WYSIWYG editor only', async ({ page }) => {
   await page.goto('/');
+  await page.locator('.recent-page-secondary').click();
 
   await expect(page.locator('.wysiwyg-editor-pane')).toBeVisible();
   await expect(liveEditor(page)).toBeVisible();
@@ -94,6 +96,7 @@ test('toolbar hides the app name and keeps draggable space around controls', asy
 
 test('WYSIWYG editor uses the same warm page background as the shell', async ({ page }) => {
   await page.goto('/');
+  await page.locator('.recent-page-secondary').click();
   await expect(liveEditor(page)).toBeVisible();
 
   const colors = {
@@ -108,6 +111,7 @@ test('WYSIWYG editor uses the same warm page background as the shell', async ({ 
 
 test('ordinary Markdown remains editable in WYSIWYG mode', async ({ page }) => {
   await page.goto('/');
+  await page.locator('.recent-page-secondary').click();
   await expect(liveEditor(page)).toBeVisible();
   const editor = liveEditorContent(page);
   await expect(editor).toBeVisible();
@@ -134,6 +138,7 @@ test('live preview reveals Markdown markers in the active block', async ({ page 
 
 test('editor and preview panes keep compact vertical reading space', async ({ page }) => {
   await page.goto('/');
+  await page.locator('.recent-page-secondary').click();
   await expect(liveEditor(page)).toBeVisible();
 
   const editorPadding = await liveEditorSurface(page).evaluate((el) => {
@@ -152,6 +157,7 @@ test('editor and preview panes keep compact vertical reading space', async ({ pa
 
 test('toolbar toggles source mode without showing Word preview', async ({ page }) => {
   await page.goto('/');
+  await page.locator('.recent-page-secondary').click();
 
   await page.getByRole('button', { name: '源码模式' }).click();
   await expect(page.locator('.editor-pane')).toBeVisible();
@@ -557,6 +563,7 @@ test('legacy Markdown preview is not mounted by default', async ({ page }) => {
 
 test('Word preview uses the right panel instead of replacing the editor', async ({ page }) => {
   await page.goto('/');
+  await page.locator('.recent-page-secondary').click();
   await page.getByRole('button', { name: 'Word 预览' }).click();
 
   await expect(page.locator('.wysiwyg-editor-pane')).toBeVisible();
@@ -565,6 +572,7 @@ test('Word preview uses the right panel instead of replacing the editor', async 
 
 test('Word preview panel keeps the editor visible while resizing', async ({ page }) => {
   await page.goto('/');
+  await page.locator('.recent-page-secondary').click();
   await page.getByRole('button', { name: 'Word 预览' }).click();
 
   const editor = page.locator('.wysiwyg-editor-pane');
@@ -744,23 +752,24 @@ test('license settings activate beta slots for Word and HTML presets', async ({ 
   await expect(page.getByRole('heading', { name: '内测授权' })).toBeVisible();
   await expect(page.getByText('内测码只用于开启本机额外自定义槽位。')).toBeVisible();
   await expect(page.getByText(/购买|订阅|收费/)).toHaveCount(0);
-  await page.getByLabel('内测码').fill('FOLIA-BETA-2026');
+  // 复用内置的本机内测配置，槽位数量独立按 ISS-216 验收。
+  await page.getByLabel('内测码').fill(Object.keys(LOCAL_BETA_CODES)[0]);
   await page.getByRole('button', { name: '激活内测授权' }).click();
 
   await expect(page.getByText('内测授权已启用。')).toBeVisible();
   await expect(page.getByText('已启用', { exact: true })).toBeVisible();
   await expect(page.getByText('Word 自定义预设槽位')).toBeVisible();
-  await expect(page.getByText('8 个')).toHaveCount(2);
+  await expect(page.getByText('6 个')).toHaveCount(2);
 
   await page.getByRole('button', { name: 'Word 导出', exact: true }).click();
   await page.getByRole('tab', { name: '自定义槽位' }).click();
-  await expect(page.getByText('0/8', { exact: true })).toBeVisible();
+  await expect(page.getByText('0/6', { exact: true })).toBeVisible();
   await expect(page.getByText('受邀可用')).toHaveCount(0);
   await expect(page.getByText(/朋友/)).toHaveCount(0);
 
   await page.getByRole('button', { name: 'HTML 导出', exact: true }).click();
   await page.getByRole('tab', { name: '自定义槽位' }).click();
-  await expect(page.getByText('0/8', { exact: true })).toBeVisible();
+  await expect(page.getByText('0/6', { exact: true })).toBeVisible();
   await expect(page.getByText(/朋友/)).toHaveCount(0);
 });
 
@@ -1322,11 +1331,14 @@ test('appearance settings switch the app into dark theme', async ({ page }) => {
 
   await page.getByRole('button', { name: '设置' }).click();
   await page.getByRole('button', { name: '外观' }).click();
-  await page.getByRole('combobox').first().selectOption('dark');
+  const darkTheme = page.locator('.settings-theme-card--built-in').filter({
+    has: page.locator('.settings-theme-card-name', { hasText: '深色' }),
+  });
+  await darkTheme.click();
 
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  await expect(page.locator('.app-layout')).toHaveAttribute('data-theme', 'dark');
-  await expect(page.locator('.settings-select').first()).toHaveValue('dark');
+  expect(await page.locator('html').evaluate((el) => el.style.colorScheme)).toBe('dark');
+  await expect(darkTheme).toHaveClass(/active/);
 
   const darkColors = await page.evaluate(() => {
     const app = document.querySelector('.app-layout') as HTMLElement | null;
@@ -1352,7 +1364,7 @@ test('settings modal first frame is non-blank on cold start (no preload window)'
   /* ISS-180 闭合（DEC-124 决策 4 新契约）：
      - 不再要求点击后立刻就有 overlay——允许你点设置后等一会儿让模块就绪；
      - 但 `.settings-overlay` 第一次出现在 DOM 的那一帧，必须是真实内容
-       （带「设置」标题 + 「通用」标题 + 4 行默认控件），且全程
+       （带「设置」标题 + 「通用」标题 + 7 行默认控件），且全程
        `.settings-modal-skeleton` 0 帧。
      旧的「overlayOpacity > 0.5」只验证入场动画起点，与骨架问题无关。 */
   await page.goto('/');
@@ -1411,10 +1423,10 @@ test('settings modal first frame is non-blank on cold start (no preload window)'
   // 首帧的 overlay / modal 都不带 skeleton / loading 类。
   expect(snapshot.overlayClass).not.toMatch(/settings-overlay--loading/);
   expect(snapshot.modalClass).not.toMatch(/settings-modal-skeleton/);
-  // 首帧的真实内容必须齐备：标题、通用 section 标题、4 行默认控件、9 个 nav。
+  // 首帧的真实内容必须齐备：标题、通用 section 标题、7 行默认控件、9 个 nav。
   expect(snapshot.title).toBe('设置');
   expect(snapshot.sectionTitle).toBe('通用');
-  expect(snapshot.rowCount).toBe(4);
+  expect(snapshot.rowCount).toBe(7);
   expect(snapshot.navButtons).toEqual([
     '通用', '编辑器', '预览', '外观', 'Word 导出', 'HTML 导出', '授权', '问题与反馈', '关于',
   ]);
@@ -1481,7 +1493,7 @@ test('settings modal first frame is non-blank after cache is cleared', async ({ 
   expect(snapshot.modalClass).not.toMatch(/settings-modal-skeleton/);
   expect(snapshot.title).toBe('设置');
   expect(snapshot.sectionTitle).toBe('通用');
-  expect(snapshot.rowCount).toBe(4);
+  expect(snapshot.rowCount).toBe(7);
 
   await page.keyboard.press('Escape');
   await expect(page.locator('.settings-modal')).toHaveCount(0);

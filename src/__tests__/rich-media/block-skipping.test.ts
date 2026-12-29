@@ -186,12 +186,12 @@ describe('DEC-119 Phase 2 — IR 异步代码块渲染 per-block hash 跳过', (
     expect(ir).not.toBeNull();
     if (!ir) throw new Error('ir pre not found');
 
-    // 模拟 Lute 渲染：IR DOM 含 1 个 .language-mermaid 块
+    // Lute 在同一围栏内生成可编辑源码和预览副本，两者具有相同语言类。
     ir.innerHTML = [
       '<p data-block="0"><span data-type="text">标题</span></p>',
       '<div data-block="1" data-type="code-block"><pre>',
       '<code class="language-mermaid">graph TD\n  A[开始] --&gt; B[结束]\n</code>',
-      '<div class="vditor-ir__preview" data-render="2"></div>',
+      '<div class="vditor-ir__preview" data-render="2"><code class="language-mermaid">graph TD\n  A[开始] --&gt; B[结束]\n</code></div>',
       '</pre></div>',
     ].join('');
 
@@ -211,7 +211,10 @@ describe('DEC-119 Phase 2 — IR 异步代码块渲染 per-block hash 跳过', (
     expect(VditorMock.mathRender).not.toHaveBeenCalled();
     expect(VditorMock.chartRender).not.toHaveBeenCalled();
     // 验证第一次调用后 .language-mermaid 节点上有 data-source-hash attr
-    const mermaidEl = ir.querySelector<HTMLElement>('.language-mermaid');
+    const preview = ir.querySelector<HTMLElement>('.vditor-ir__preview')!;
+    expect(VditorMock.mermaidRender.mock.calls[0][0]).toBe(preview);
+    expect(ir.querySelector('.language-mermaid')!.hasAttribute('data-source-hash')).toBe(false);
+    const mermaidEl = preview.querySelector<HTMLElement>('.language-mermaid');
     expect(mermaidEl).not.toBeNull();
     expect(mermaidEl!.getAttribute('data-source-hash')).toBeTruthy();
 
@@ -260,7 +263,7 @@ describe('DEC-119 Phase 2 — IR 异步代码块渲染 per-block hash 跳过', (
     ir.innerHTML = [
       '<div data-block="0" data-type="code-block"><pre>',
       '<code class="language-mermaid">graph TD\n  A[开始]\n</code>',
-      '<div class="vditor-ir__preview" data-render="2"></div>',
+      '<div class="vditor-ir__preview" data-render="2"><code class="language-mermaid">graph TD\n  A[开始]\n</code></div>',
       '</pre></div>',
     ].join('');
 
@@ -277,7 +280,7 @@ describe('DEC-119 Phase 2 — IR 异步代码块渲染 per-block hash 跳过', (
     ir.innerHTML = [
       '<div data-block="0" data-type="code-block"><pre>',
       '<code class="language-mermaid">graph TD\n  A[开始] --&gt; C[新]\n</code>',
-      '<div class="vditor-ir__preview" data-render="2"></div>',
+      '<div class="vditor-ir__preview" data-render="2"><code class="language-mermaid">graph TD\n  A[开始] --&gt; C[新]\n</code></div>',
       '</pre></div>',
     ].join('');
 
@@ -327,7 +330,7 @@ describe('DEC-119 Phase 2 — IR 异步代码块渲染 per-block hash 跳过', (
     ir.innerHTML = [
       '<div data-block="0" data-type="code-block"><pre>',
       '<code class="language-mermaid">graph TD\n  A --&gt; B\n</code>',
-      '<div class="vditor-ir__preview" data-render="2"></div>',
+      '<div class="vditor-ir__preview" data-render="2"><code class="language-mermaid">graph TD\n  A --&gt; B\n</code></div>',
       '</pre></div>',
     ].join('');
 

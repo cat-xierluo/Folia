@@ -1,6 +1,3 @@
-// ISS-211:persisted 资产被重新插入其它文档时,insertForMarkdown 以调用方
-// 提供的 docBaseName 重算相对路径;此前 registerImageAsset 恒传 '',
-// 生成 `./.assets/name.png`（首段为空 → 相对路径非法）。
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import { registerImageAsset } from './mediaInsertionService';
@@ -19,40 +16,39 @@ describe('registerImageAsset (ISS-211 跨文档重插路径)', () => {
     expect(markdown).toContain('blob:');
   });
 
-  it('persisted 资产:按传入 docPath 重算 <base>.assets/ 相对路径', async () => {
+  it('跨文档重插的图片在目标路径确认前使用原始临时地址', async () => {
     const store = new ImageAssetStore();
     const first = await registerImageAsset(store, {
       bytes: PNG_BYTES,
       desiredName: 'screenshot.png',
       mime: 'image/png',
     });
-    // 模拟资产已被文档 A 落盘（persistedInto 有记录、objectUrl 仍在）
-    const asset = first.asset;
-    (asset as { state: string }).state = 'persisted';
-    (asset as { persistedInto?: string[] }).persistedInto = ['/tmp/A/报告.md'];
+    store.markPersisted(first.asset.hash, '/tmp/A/报告.md');
 
     const again = await registerImageAsset(
       store,
       { bytes: PNG_BYTES, desiredName: 'screenshot.png', mime: 'image/png' },
       { docPath: '/tmp/B/minutes.md' },
     );
-    expect(again.markdown).toBe('![screenshot.png](./minutes.assets/screenshot.png)');
+    expect(again.markdown).toContain(first.asset.objectUrl);
+    expect(again.markdown).not.toContain('.assets/');
   });
 
-  it('persisted 资产未传 docPath:维持旧行为（空 base,向后兼容）', async () => {
+  it('未命名文档重用已保存的图片时，保留可供首次保存替换的地址', async () => {
     const store = new ImageAssetStore();
     const first = await registerImageAsset(store, {
       bytes: PNG_BYTES,
       desiredName: 'a.png',
       mime: 'image/png',
     });
-    (first.asset as { state: string }).state = 'persisted';
+    store.markPersisted(first.asset.hash, '/tmp/A/报告.md');
 
     const again = await registerImageAsset(store, {
       bytes: PNG_BYTES,
       desiredName: 'a.png',
       mime: 'image/png',
     });
-    expect(again.markdown).toBe('![a.png](./.assets/a.png)');
+    expect(again.markdown).toContain(first.asset.objectUrl);
+    expect(again.markdown).not.toContain('./.assets/');
   });
 });

@@ -14,7 +14,7 @@ export interface Tab {
   file: OpenedFile;
   editorMode: EditorMode;
   rightPanelMode: RightPanelMode;
-  /** 草稿是否已落盘。大文件（> DRAFT_PERSIST_MAX_BYTES）降级时为 false，仅内存。 */
+  /** 标签是否包含可直接使用的正文。仅保留路径、等待重读时为 false。 */
   draftPersisted: boolean;
   /** 是否占位标签（bootstrap/关到最后一个时补的空标签）。占位时显示最近文件首页，而非编辑器。 */
   isPlaceholder: boolean;
@@ -39,7 +39,7 @@ export interface PersistedSession extends SessionState {
   version: 1;
 }
 
-/** 单标签草稿内容超过此阈值（256KB）不持久化内容，只存 path。呼应 ISS-159。 */
+/** 可重读的干净文档超过此长度时只存路径。未保存草稿只受会话总预算约束。 */
 export const DRAFT_PERSIST_MAX_BYTES = 256 * 1024;
 /** 标签总数上限，超出 LRU 关最旧非激活标签。 */
 export const MAX_TABS = 12;

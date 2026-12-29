@@ -29,7 +29,7 @@ export const DEFAULT_LICENSE_STATE: LicenseState = {
   customThemePresetLimit: STANDARD_PRESET_SLOT_LIMIT,
 };
 
-const LOCAL_BETA_CODES: Record<string, Pick<LicenseState, 'customExportPresetLimit' | 'customHtmlExportPresetLimit' | 'customThemePresetLimit' | 'expiresAt'>> = {
+export const LOCAL_BETA_CODES: Readonly<Record<string, Pick<LicenseState, 'customExportPresetLimit' | 'customHtmlExportPresetLimit' | 'customThemePresetLimit' | 'expiresAt'>>> = {
   YWXLAW: {
     // ISS-216:槽位回收——主题 8→3,Word/HTML 导出 8→6(用户口径 2026-08-30)。
     customExportPresetLimit: 6,

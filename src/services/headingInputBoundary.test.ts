@@ -89,13 +89,34 @@ describe('#211 标题输入边界生命周期', () => {
     expect(selection.anchorNode).toBe(marker().firstChild);
   });
 
-  it.each(['middle', 'marker', 'before-marker', 'empty', 'paragraph', 'cross-block', 'outside'] as const)('不介入 %s 选区', (position) => {
-    if (position === 'empty') ir.innerHTML = markup(2, '');
+  it('空标题仅在标记后的折叠光标处提供空行落点，取消时精确还原', () => {
+    ir.innerHTML = markup(2, '');
+    const selection = caret(heading(), 1);
+    start();
+    expect(marker().getAttribute('contenteditable')).toBe('false');
+    expect(heading().lastChild?.nodeName).toBe('BR');
+    expect(heading().textContent).toBe('## ');
+    expect(selection.anchorNode).toBe(heading());
+    expect(selection.anchorOffset).toBe(1);
+    ir.dispatchEvent(new CompositionEvent('compositionend', { data: '', bubbles: true }));
+    expect(heading().childNodes).toHaveLength(1);
+    expect(ir.innerHTML).toBe(markup(2, ''));
+  });
+
+  it('空标题输入完成保留已填充的文本节点', () => {
+    ir.innerHTML = markup(2, '');
+    caret(heading(), 1);
+    start();
+    heading().lastChild!.replaceWith('标题');
+    ir.dispatchEvent(new CompositionEvent('compositionend', { data: '标题', bubbles: true }));
+    expect(ir.innerHTML).toBe(markup(2, '标题'));
+  });
+
+  it.each(['middle', 'marker', 'before-marker', 'paragraph', 'cross-block', 'outside'] as const)('不介入 %s 选区', (position) => {
     let outside: HTMLElement | undefined;
     if (position === 'marker') caret(marker().firstChild!, 1);
     else if (position === 'before-marker') caret(heading(), 0);
     else if (position === 'paragraph') caret(ir.querySelector('p')!.firstChild!);
-    else if (position === 'empty') caret(heading(), 1);
     else if (position === 'outside') {
       outside = document.createElement('h2'); outside.textContent = '外部'; document.body.append(outside);
       caret(outside.firstChild!);

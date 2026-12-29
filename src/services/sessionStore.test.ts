@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   loadSession,
+  savedWindowLabels,
+  storedSnapshot,
   saveSession,
   clearSession,
   SESSION_STORAGE_KEY,
@@ -122,57 +124,92 @@ describe('sessionStore.saveSession', () => {
     saveSession(session);
     const raw = JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY)!) as PersistedSession;
     expect(raw.tabs[0].file.docxHtml).toBeUndefined();
-    expect(raw.tabs[0].draftPersisted).toBe(true);
+    expect(raw.tabs[0].draftPersisted).toBe(false);
     expect(raw.tabs[0].file.path).toBe('/tmp/docx.docx');
   });
 
-  it('总占用超 SESSION_PERSIST_MAX_BYTES：从最大 tab 起降级，收进预算', () => {
-    // 两个 700KB 草稿：任一单独不超 256KB 阈值，但合计超 2MB 预算。
-    const bigA = 'a'.repeat(700 * 1024);
-    const bigB = 'b'.repeat(700 * 1024);
-    const session: SessionState = {
-      tabs: [makeTab('a', bigA), makeTab('b', bigB)],
-      activeTabId: 'a',
-      recentFiles: [],
-    };
-    saveSession(session);
-    const raw = JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY)!) as PersistedSession;
-    const a = raw.tabs.find((t) => t.id === 'a')!;
-    const b = raw.tabs.find((t) => t.id === 'b')!;
-    // 两个都该被降级（单 tab 700KB 超出 2MB 预算，须双降才能收进预算）。
-    expect(a.draftPersisted).toBe(false);
-    expect(a.file.content).toBe('');
-    expect(b.draftPersisted).toBe(false);
-    expect(b.file.content).toBe('');
-    expect(raw.tabs.length).toBe(2);
-    // 降级后应确实落在预算内。
-    expect(JSON.stringify(raw).length).toBeLessThanOrEqual(SESSION_PERSIST_MAX_BYTES);
+  it('超过单标签阈值也保留未落盘的正文与撤销到原文所需的基线', () => {
+    const content = '案'.repeat(270 * 1024);
+    const dirty = makeTab('edited', content, true);
+    dirty.file.lastSavedContent = '原文';
+    const untitled = makeTab('untitled', content);
+    untitled.file.path = '';
+    const missing = { ...makeTab('missing', content), pathInvalid: true };
+    const session = { ...emptySession(), tabs: [dirty, untitled, missing], activeTabId: dirty.id };
+    expect(saveSession(session)).toBe(true);
+    for (const tab of loadSession().tabs) {
+      expect(tab.file.content.length).toBe(content.length);
+      expect(tab.draftPersisted).toBe(true);
+    }
+    expect(loadSession()).toEqual(session);
   });
 
-  it('预算降级优先剥最大 tab；恰好可容时较小 tab 保留完整内容', () => {
-    // 800KB + 300KB：总 1.1MB 超 1MB 预算……用 1.5MB 预算验证边界（超过 256KB 阈值的单 tab 不受影响）。
-    // 构造：big=1200KB（>256KB 会被 ISS-159 规则降级），mid=600KB。
-    // 为隔离预算循环，两个都控制在 256KB 阈值以下，总量超预算。
-    const bigA = 'a'.repeat(500 * 1024);
-    const bigB = 'b'.repeat(300 * 1024);
-    const small = 's'.repeat(1024);
-    const session: SessionState = {
-      tabs: [makeTab('big', bigA), makeTab('mid', bigB), makeTab('small', small)],
-      activeTabId: 'big',
-      recentFiles: [],
-    };
-    saveSession(session);
-    const raw = JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY)!) as PersistedSession;
-    const big = raw.tabs.find((t) => t.id === 'big')!;
-    const s = raw.tabs.find((t) => t.id === 'small')!;
-    // 总量 500KB+300KB+1KB 超预算：应至少剥掉最大（500KB）；剥掉一个后若仍超预算则继续剥。
-    expect(big.draftPersisted).toBe(false);
-    expect(big.file.content).toBe('');
-    // mid 300KB + small 1KB = 301KB 仍可能超预算（若预算恰为 500KB）——这里不断言其状态，
-    // 只断言最小区块从未被降级（预算循环按大小降序，从大到小剥）。
-    expect(s.draftPersisted).toBe(true);
-    expect(s.file.content).toBe(small);
-    expect(JSON.stringify(raw).length).toBeLessThanOrEqual(SESSION_PERSIST_MAX_BYTES);
+  it('单个标签均小于阈值，合计超预算时只降级可从磁盘重建的最大标签', () => {
+    const dirty = makeTab('edited', '草'.repeat(250 * 1024), true);
+    dirty.file.lastSavedContent = '稿'.repeat(250 * 1024);
+    const tabs = [dirty, ...[240, 200, 190, 180].map((size) => {
+      const tab = makeTab(String(size), 'x'.repeat(size * 1024));
+      tab.file.lastSavedContent = tab.file.content;
+      return tab;
+    })];
+    const session = { ...emptySession(), tabs, activeTabId: dirty.id };
+    expect(JSON.stringify(session).length).toBeGreaterThan(SESSION_PERSIST_MAX_BYTES);
+    expect(saveSession(session)).toBe(true);
+    const result = loadSession();
+    expect(result.tabs.filter((t) => !t.draftPersisted).map((t) => t.id)).toEqual(['240']);
+    expect(result.tabs[0].file.content.length).toBe(dirty.file.content.length);
+    expect(result.tabs[0]).toEqual(dirty);
+    expect(tabs[1].file.content.length).toBe(240 * 1024);
+    expect(localStorage.getItem(SESSION_STORAGE_KEY)!.length).toBeLessThanOrEqual(SESSION_PERSIST_MAX_BYTES);
+  });
+
+  it('不可重建的草稿超出预算时保留上一份可用快照并报告失败', () => {
+    const previous = { ...emptySession(), tabs: [makeTab('last')], activeTabId: 'last' };
+    expect(saveSession(previous)).toBe(true);
+    const huge = makeTab('new', 'x'.repeat(SESSION_PERSIST_MAX_BYTES + 1), true);
+    expect(saveSession({ ...previous, tabs: [huge] })).toBe(false);
+    expect(loadSession()).toEqual(previous);
+  });
+
+  it('某个标签超预算时保留它的上次草稿，同时更新其余可容纳的草稿', () => {
+    const large = makeTab('large', '上次可用草稿', true);
+    const small = makeTab('small', '旧内容', true);
+    const session = { ...emptySession(), activeTabId: small.id, tabs: [large, small] };
+    expect(saveSession(session)).toBe(true);
+    large.file.content = '文'.repeat(SESSION_PERSIST_MAX_BYTES + 1);
+    small.file.content = '已补完的另一份草稿';
+    expect(saveSession(session)).toBe(false);
+    expect(loadSession().tabs.map((tab) => tab.file.content)).toEqual(['上次可用草稿', '已补完的另一份草稿']);
+    expect(large.file.content.length).toBe(SESSION_PERSIST_MAX_BYTES + 1);
+  });
+
+  it('新超大草稿没有旧副本时仍备份其他草稿，不生成空正文占位', () => {
+    const large = makeTab('large', '文'.repeat(SESSION_PERSIST_MAX_BYTES + 1), true);
+    const small = makeTab('small', '可恢复', true);
+    expect(saveSession({ ...emptySession(), activeTabId: large.id, tabs: [large, small] })).toBe(false);
+    expect(loadSession()).toMatchObject({ activeTabId: small.id, tabs: [small] });
+  });
+
+  it('单个损坏标签不影响读取其余草稿，缺失保存基线可再次持久化', () => {
+    const intact = makeTab('intact', '有效正文', true);
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+      ...emptySession(), version: 1, activeTabId: intact.id, tabs: [null, {}, {
+        ...intact, file: { ...intact.file, lastSavedContent: undefined },
+      }],
+    }));
+    const session = loadSession();
+    expect(session.tabs).toEqual([intact]);
+    expect(saveSession(session)).toBe(true);
+    expect(loadSession().tabs).toEqual([intact]);
+  });
+
+  it('老版本剥离了 DOCX 预览但未标记降级，恢复时仍须重读', () => {
+    const tab = makeDocxTab('doc', '');
+    delete tab.file.docxHtml;
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+      ...emptySession(), tabs: [tab], activeTabId: tab.id, version: 1,
+    }));
+    expect(loadSession().tabs[0].draftPersisted).toBe(false);
   });
 
   it('预算超限时保留 activeTabId 与最近文件', () => {
@@ -187,6 +224,23 @@ describe('sessionStore.saveSession', () => {
     const raw = JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY)!) as PersistedSession;
     expect(raw.activeTabId).toBe('b');
     expect(raw.recentFiles).toHaveLength(1);
+  });
+
+  it('实际可用配额低于预算时可只缩减干净标签，完整保留其他草稿', () => {
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => {
+      throw new DOMException('quota', 'QuotaExceededError');
+    });
+    try {
+      const dirty = makeTab('draft', '新改动', true);
+      const clean = makeTab('clean', '原件'.repeat(1000));
+      expect(saveSession({ ...emptySession(), tabs: [dirty, clean], activeTabId: dirty.id })).toBe(true);
+      expect(setItem).toHaveBeenCalledTimes(2);
+      const loaded = loadSession();
+      expect(loaded.tabs[0]).toEqual(dirty);
+      expect(loaded.tabs[1]).toMatchObject({ draftPersisted: false, file: { path: clean.file.path, content: '' } });
+    } finally {
+      setItem.mockRestore();
+    }
   });
 
   it('localStorage 写失败（超限）返回 false 且不抛异常', () => {
@@ -204,5 +258,25 @@ describe('sessionStore.clearSession', () => {
     localStorage.setItem(SESSION_STORAGE_KEY, '{}');
     clearSession();
     expect(localStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
+  });
+});
+
+describe('独立窗口的会话归属', () => {
+  it('独立读写、按原值回收，不覆盖同名窗口后来写入的内容', () => {
+    const label = 'tab-window-demo';
+    const main = { ...emptySession(), tabs: [makeTab('a', '原始草稿', true)], activeTabId: 'a' };
+    const other = { ...emptySession(), tabs: [makeTab('b', '移交稿', true)], activeTabId: 'b' };
+    expect(saveSession(main)).toBe(true);
+    expect(saveSession(other, label)).toBe(true);
+    const previous = storedSnapshot(label)!;
+    expect(savedWindowLabels()).toEqual([label]);
+    other.tabs[0].file.content = '更新过的草稿';
+    expect(saveSession(other, label)).toBe(true);
+    clearSession(label, previous);
+    expect(loadSession(label)).toEqual(other);
+    expect(loadSession()).toEqual(main);
+    clearSession(label, storedSnapshot(label)!);
+    expect(savedWindowLabels()).toEqual([]);
+    expect(loadSession()).toEqual(main);
   });
 });

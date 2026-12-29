@@ -1,5 +1,6 @@
 import { diagnosticLog } from '../services/diagnosticLog';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { flushSync } from 'react-dom';
 import { MediaPlaceholder } from './MediaPlaceholder';
 import { attachCodeBlockCopy, type CodeCopyLabels } from '../services/codeBlockCopyService';
 import type { RenderDiagnostic } from '../services/renderCoordinator';
@@ -33,6 +34,9 @@ type WysiwygEditorPaneProps = {
   source: string;
   documentId?: string;
   onChange: (value: string) => void;
+  /** 只接收编辑面产生的输入，和程序性 setValue 回调分开。 */
+  onUserInput?: (value: string) => void;
+  flushInputRef?: RefObject<(() => void) | null>;
   onViewComplexTable?: (block: HtmlTableBlock, anchor: HTMLElement) => void;
   filePath?: string;
   /** ISS-228：编辑器就绪时上报撤销/重做 API，卸载/销毁时上报 null。
@@ -530,35 +534,12 @@ function sanitizeIrDom(editor: import('vditor').default | null, markdownSource: 
  * 们直接调 Render 方法绕过 processCodeRender，data-render 维持 sanitize
  * 后的值，不影响功能）。
  *
- * DEC-119 Phase 2 调度优化：每个 renderer 调用前先按 selector 扫 IR
- * DOM 节点，对比每个节点 textContent 的 hash 与 data-source-hash
- * attr；全部匹配时直接跳过整条 renderer（含 addScript 微任务 + 整片
- * DOM 扫描）。高频 input 场景（5+ mermaid 块文档，20+ cps）下省去对
- * 未变化语言的全量重跑。详细见下方 ASYNC_RENDERER_SPECS。
- *
- * 已知高频 input 时 mermaid 渲染会被重复触发（Vditor Render API 是
- * fire-and-forget，folia 无法拦截过期产物），最终胜出者覆盖前者。功
- * 能正确，仅极短窗口 preview 闪烁；权衡修复 detached-node 竞争后这是
- * 可接受的副作用，未来如需消除可由 Vditor 上游 processCodeRender 暴露
- * promise-based API 后重构。
- */
-/**
- * Vditor 内部代码块渲染器 + 触发它的 CSS selector + 调用形态。
- *
- * DEC-119 Phase 2 调度优化：对每种语言，rerenderAsyncCodeBlocks 先用
- * selector 找 IR DOM 中所有匹配节点，对比每个节点 textContent 的 hash
- * 与节点上 `data-source-hash` 属性：所有节点 hash 都匹配时直接跳过
- * 整个 renderer 调用（包括 addScript 微任务 + 整片 DOM 扫描），省掉
- * DEC-118 修 detached-node 竞争时引入的"每次 input 全量 10 renderer"
- * 冗余。
- *
- * call 字段为四类：(ir, cdn, theme) / (ir, cdn) / (ir, cdn, theme) /
- * (ir, { cdn, math }) 第四种仅 mathRender 用。`needsTheme` / `needsMath`
- * 标记 call 形态，rerenderAsyncCodeBlocks 据此分发参数。
+ * 只在 .vditor-ir__preview 内运行渲染器。IR 同时保留可编辑源码和
+ * 预览副本，二者都带 language-* 类。传入整个 IR 会把源码也变成
+ * SVG、画布或错误提示，下一次编辑就会反向污染 Markdown。
  */
 type RendererSpec = {
   selector: string;
-  needsTheme: boolean;
   needsMath: boolean;
   call: (Vditor: typeof import('vditor').default, ir: HTMLElement, cdn: string, theme: string) => void;
   callMath: (Vditor: typeof import('vditor').default, ir: HTMLElement, cdn: string, math: Record<string, unknown>) => void;
@@ -567,70 +548,60 @@ type RendererSpec = {
 const ASYNC_RENDERER_SPECS: ReadonlyArray<RendererSpec> = [
   {
     selector: '.language-mermaid',
-    needsTheme: true,
     needsMath: false,
     call: (V, ir, cdn, theme) => V.mermaidRender(ir, cdn, theme),
     callMath: () => {},
   },
   {
     selector: '.language-flowchart',
-    needsTheme: false,
     needsMath: false,
     call: (V, ir, cdn) => V.flowchartRender(ir, cdn),
     callMath: () => {},
   },
   {
     selector: '.language-plantuml',
-    needsTheme: false,
     needsMath: false,
     call: (V, ir, cdn) => V.plantumlRender(ir, cdn),
     callMath: () => {},
   },
   {
     selector: '.language-graphviz',
-    needsTheme: false,
     needsMath: false,
     call: (V, ir, cdn) => V.graphvizRender(ir, cdn),
     callMath: () => {},
   },
   {
     selector: '.language-markmap',
-    needsTheme: false,
     needsMath: false,
     call: (V, ir, cdn) => V.markmapRender(ir, cdn),
     callMath: () => {},
   },
   {
     selector: '.language-mindmap',
-    needsTheme: true,
     needsMath: false,
     call: (V, ir, cdn, theme) => V.mindmapRender(ir, cdn, theme),
     callMath: () => {},
   },
   {
     selector: '.language-echarts',
-    needsTheme: true,
     needsMath: false,
     call: (V, ir, cdn, theme) => V.chartRender(ir, cdn, theme),
     callMath: () => {},
   },
   {
     selector: '.language-abc',
-    needsTheme: false,
     needsMath: false,
     call: (V, ir, cdn) => V.abcRender(ir, cdn),
     callMath: () => {},
   },
   {
     selector: '.language-smiles',
-    needsTheme: true,
     needsMath: false,
     call: (V, ir, cdn, theme) => V.SMILESRender(ir, cdn, theme),
     callMath: () => {},
   },
   {
     selector: '.language-math',
-    needsTheme: false,
     needsMath: true,
     call: () => {},
     callMath: (V, ir, cdn, math) => V.mathRender(ir, { cdn, math }),
@@ -667,53 +638,16 @@ function rerenderAsyncCodeBlocks(editor: import('vditor').default): void {
     const theme = opts.theme === 'dark' ? 'dark' : 'light';
     const mathOptions = opts.preview?.math ?? { inlineDigit: false, macros: {} };
 
-    // DEC-119 Phase 2 per-block source-hash skip：每个 renderer 在
-    // 调用前先扫 selector 找所有匹配节点，对比每个节点当前 textContent
-    // 的 hash 与 data-source-hash attr。若全部匹配，说明该语言下没有
-    // 任何"新增或源代码变化"的块，直接跳过该 renderer —— 省一次
-    // addScript().then() 微任务 hop 与一次 querySelectorAll 全片扫描。
-    // Vditor 自身的 mermaidRender / chartRender 内部虽然有
-    // `data-processed="true"` per-block skip，但即使没有变化的块，仍要
-    // 付出 addScript 微任务 + 内部 getElements().forEach 迭代成本。
-    // 高频 input 场景（5+ mermaid 块文档，20+ cps）下跳过未变化语言
-    // 收益显著。
-    //
-    // 必须注意：调用 renderer 前先把当前 textContent 的 hash 写回节点
-    // 的 data-source-hash attr —— Vditor 渲染器会把 textContent 替换为
-    // SVG / canvas / katex HTML，渲染后 textContent 不再是源代码，hash
-    // attr 必须保留才能在下次 input 时作为"上次成功渲染的源代码标识"。
-    for (const spec of ASYNC_RENDERER_SPECS) {
-      const elements = ir.querySelectorAll<HTMLElement>(spec.selector);
-      if (elements.length === 0) continue;
-
-      const hashes: string[] = [];
-      let allUpToDate = true;
-      for (let i = 0; i < elements.length; i++) {
-        const el = elements[i];
-        const source = el.textContent ?? '';
-        const hash = hashBlockSource(source);
-        hashes[i] = hash;
-        if (el.getAttribute('data-source-hash') !== hash) {
-          allUpToDate = false;
-        }
-      }
-
-      if (allUpToDate) {
-        // 没有任何块需要重新渲染，跳过整条 addScript 链
-        continue;
-      }
-
-      // 渲染前先把 hash 写回 attr（Vditor 渲染器随后会改 textContent）
-      for (let i = 0; i < elements.length; i++) {
-        elements[i].setAttribute('data-source-hash', hashes[i]);
-      }
-
-      if (spec.needsMath) {
-        spec.callMath(Vditor, ir, cdn, mathOptions);
-      } else if (spec.needsTheme) {
-        spec.call(Vditor, ir, cdn, theme);
-      } else {
-        spec.call(Vditor, ir, cdn, theme);
+    // 先找预览容器，普通正文仅做一次 DOM 查找。已渲染或正在渲染的块无需重跑。
+    for (const preview of ir.querySelectorAll<HTMLElement>('.vditor-ir__preview')) {
+      for (const spec of ASYNC_RENDERER_SPECS) {
+        const el = preview.querySelector<HTMLElement>(spec.selector);
+        if (!el || el.dataset.processed === 'true') continue;
+        const hash = hashBlockSource(el.textContent ?? '');
+        if (el.getAttribute('data-source-hash') === hash) continue;
+        el.setAttribute('data-source-hash', hash);
+        if (spec.needsMath) spec.callMath(Vditor, preview, cdn, mathOptions);
+        else spec.call(Vditor, preview, cdn, theme);
       }
     }
   } catch (error) {
@@ -723,7 +657,7 @@ function rerenderAsyncCodeBlocks(editor: import('vditor').default): void {
   }
 }
 
-export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePath, documentId, onHistoryApiChange }: WysiwygEditorPaneProps) {
+export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef, onViewComplexTable, filePath, documentId, onHistoryApiChange }: WysiwygEditorPaneProps) {
   const settings = useSettings();
   const t = useCallback(
     (key: Parameters<typeof translate>[1]) => translate(settings.locale, key),
@@ -756,6 +690,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
   const sanitizingRef = useRef(false);
   const initializingRef = useRef(false);
   const userInteractedRef = useRef(false);
+  const pendingInput = useRef(false);
   // ISS-94：新建空白文件时编辑器初始化完成后自动 focus 一次。
   // ref 标记「已 focus 过一次」，避免 after() 重入或组件重渲染时反复抢焦点。
   // Vditor 按 filePath 变化销毁重建（init effect cleanup），cleanup 中重置为 false。
@@ -1092,6 +1027,13 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
     const markUserInteracted = () => {
       userInteractedRef.current = true;
     };
+    // Vditor 会延迟派发 options.input。只在编辑面发生真实内容变化后补提，
+    // 单纯点击、方向键或渲染回填不能让 Lute 规范化结果变成未保存的修改。
+    const markInput = () => {
+      if (initializingRef.current || applyingExternalValue.current || sanitizingRef.current) return;
+      if (userInteractedRef.current) pendingInput.current = true;
+    };
+    host.addEventListener('input', markInput, true);
     host.addEventListener('beforeinput', markUserInteracted, true);
     host.addEventListener('paste', markUserInteracted, true);
     host.addEventListener('drop', markUserInteracted, true);
@@ -1196,7 +1138,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
 
       initializingRef.current = true;
       userInteractedRef.current = false;
-      const editor = new Vditor(hostRef.current, {
+      const options: NonNullable<ConstructorParameters<typeof Vditor>[1]> = {
         value: latestSource.current,
         mode: 'ir',
         height: '100%',
@@ -1347,8 +1289,9 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
         },
         input(value) {
           if (cancelled || initializingRef.current || applyingExternalValue.current || sanitizingRef.current) return;
-          if (!editorHasFocus(editor)) return;
-          if (!userInteractedRef.current) return;
+          if (!userInteractedRef.current || (!pendingInput.current && !editorHasFocus(editor))) return;
+          const publish = pendingInput.current && onUserInput ? onUserInput : onChange;
+          pendingInput.current = false;
 
           // ISS-151: 每次 input 后安排折叠定时器。
           // 粘贴（insertText）不触发 keydown，所以需要在 input 中也安排折叠，
@@ -1387,7 +1330,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
 
           // DEC-119 / ISS-179 Phase 2：用户输入 / 粘贴 / 拖入后重新解析
           // 新插入的相对路径图片，无需重开文档即可显示。
-          // 仅在编辑器仍有焦点时调用，避免外部 setValue 路径误触发。
+          // 外部 setValue 回调在入口处被拦截。
           const irEl = editorRef.current?.vditor.ir?.element;
           const host = irEl?.parentElement ?? null;
           if (host) {
@@ -1403,7 +1346,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
 
           const complex = lastComplexBlocksRef.current;
           if (complex.length === 0) {
-            onChange(nextValue);
+            publish(nextValue);
             return;
           }
 
@@ -1458,7 +1401,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
                 console.error('[Folia] input() restore 后 sanitize 失败:', error);
               }
             });
-            onChange(restored);
+            publish(restored);
             return;
           }
 
@@ -1467,7 +1410,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
              text). Refresh our cache from the actual current value to
              avoid drifting. */
           lastComplexBlocksRef.current = nextBlocks.complex;
-          onChange(nextValue);
+          publish(nextValue);
         },
         keydown() {
           userInteractedRef.current = true;
@@ -1486,16 +1429,26 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
           // 传入 cancelled getter：RAF 可能在卸载后触发，需读最新标志短路。
           scheduleImmediateHeadingCollapse(editor, () => cancelled);
         },
-        blur() {
+        blur(value) {
+          if (pendingInput.current) options.input?.(value);
           if (collapseTimerRef.current !== null) {
             window.clearTimeout(collapseTimerRef.current);
             collapseTimerRef.current = null;
           }
           collapseExpandedMarkers(editorRef.current);
         },
-      });
-
+      };
+      const editor = new Vditor(hostRef.current, options);
       editorRef.current = editor;
+      if (flushInputRef) {
+        flushInputRef.current = () => {
+          if (cancelled || !pendingInput.current) return;
+          // 保存快捷键、窗口关闭和 pagehide 都可能先于 blur / 防抖回调。
+          // 在调用方读取会话快照前完成同一条清洗、锁表和 React 状态更新链。
+          flushSync(() => options.input?.(editor.getValue()));
+          if (!pendingInput.current) userInteractedRef.current = false;
+        };
+      }
       // ISS-228：编辑器就绪，向外壳上报撤销/重做 API。
       onHistoryApiChangeRef.current?.(createVditorHistoryApi(editor));
       // 监听已有标题的 class 变化及整块重建的新标题；编辑边界单独处理。
@@ -1536,6 +1489,9 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
 
     return () => {
       cancelled = true;
+      pendingInput.current = false;
+      if (flushInputRef) flushInputRef.current = null;
+      host.removeEventListener('input', markInput, true);
       host.removeEventListener('beforeinput', markUserInteracted, true);
       host.removeEventListener('paste', markUserInteracted, true);
       host.removeEventListener('drop', markUserInteracted, true);
@@ -1565,7 +1521,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
       // ISS-94：Vditor 按 filePath 变化销毁重建，重置 focus 标记让新空白文件可再次 auto-focus
       focusedOnceRef.current = false;
     };
-  }, [documentId, filePath, lockComplexTables, emitEditorValueIfChanged, onChange, retryKey, handleImageFiles, handleTextPaste]);
+  }, [documentId, filePath, lockComplexTables, emitEditorValueIfChanged, onChange, onUserInput, flushInputRef, retryKey, handleImageFiles, handleTextPaste]);
 
   useEffect(() => {
     diagnosticLog.record('editor-source', { tabId: documentId, mode: 'wysiwyg' });
@@ -1584,6 +1540,7 @@ export function WysiwygEditorPane({ source, onChange, onViewComplexTable, filePa
       return;
     }
 
+    pendingInput.current = false;
     applyingExternalValue.current = true;
     lastComplexBlocksRef.current = classifyHtmlTableBlocks(source).complex;
     // ISS-189：外部 source 更新走抑制窗口（ISS-188 的自动 reload 也命中此路径）。

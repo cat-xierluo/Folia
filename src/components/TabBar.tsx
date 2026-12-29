@@ -126,7 +126,7 @@ export function TabBar({
               onContextMenu={onContextMenu ? (e) => { e.preventDefault(); onContextMenu(tab.id, e.clientX, e.clientY); } : undefined}
             >
               {tab.file.dirty && <span data-dirty className="tabbar-dirty" />}
-              {tab.draftPersisted === false && (
+              {tab.draftPersisted === false && tab.file.fileType !== 'docx' && (
                 <span
                   data-draft-too-large
                   className="tabbar-draft-too-large"

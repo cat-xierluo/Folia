@@ -3,17 +3,18 @@ const MARKER_SELECTOR = '[data-type="heading-marker"]';
 
 /**
  * #211：隐藏标题 marker 仍是 Markdown 的一部分，不能永久移除或设为只读。
- * 仅在非空标题正文起点组合时临时隔开它，保留 Chromium 的文本偏移计数。
+ * 仅在标题正文起点组合时临时隔开它，保留 Chromium 的文本偏移计数。
  * 不取消/重放输入，不在组合过程中移动 Selection，不介入删除或跨块选区。
  */
 export function installHeadingInputBoundary(ir: HTMLElement): () => void {
   const doc = ir.ownerDocument;
-  let active: { marker: HTMLElement; editable: string | null } | undefined;
+  let active: { marker: HTMLElement; editable: string | null; anchor?: HTMLBRElement } | undefined;
   let composing = false;
 
   const restore = () => {
     if (!active) return;
-    const { marker, editable } = active;
+    const { marker, editable, anchor } = active;
+    anchor?.remove();
     if (editable === null) marker.removeAttribute('contenteditable');
     else marker.setAttribute('contenteditable', editable);
     active = undefined;
@@ -34,8 +35,19 @@ export function installHeadingInputBoundary(ir: HTMLElement): () => void {
     const heading = element?.closest(HEADING_SELECTOR);
     if (!heading || !ir.contains(heading)) return;
     const marker = heading.querySelector<HTMLElement>(`:scope > ${MARKER_SELECTOR}`);
-    // 不让当前选区所在节点变为不可编辑；空标题仍由 Vditor 原生路径处理。
+    // 在井号内部编辑时仍交由 Vditor 处理。
     if (!marker || marker.contains(node)) return;
+    // 新建的空标题只有一个隐藏标记。Chromium 会把组合文字插回标记内部。
+    // 空文本节点会让 Chromium 的组合替换偏移一位，提交时重复首字。
+    // 临时 br 提供真实的空行落点，恢复时只移除我们创建的那个节点。
+    if (node === heading && range.startOffset === 1 && heading.childNodes.length === 1
+        && heading.firstChild === marker) {
+      const anchor = doc.createElement('br');
+      heading.appendChild(anchor);
+      active = { marker, editable: marker.getAttribute('contenteditable'), anchor };
+      marker.setAttribute('contenteditable', 'false');
+      return;
+    }
     const afterMarker = doc.createRange();
     afterMarker.setStartAfter(marker);
     afterMarker.collapse(true);

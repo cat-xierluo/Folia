@@ -231,3 +231,38 @@ test('危险动画在清洗前整节点拒绝，预览、复制和导出均不�
   ]);
   expect(externalRequests).toEqual([]);
 });
+
+test('运动路径只加载文档内引用，切到源码再返回仍然生效', async ({ page }) => {
+  const requests: string[] = [];
+  await page.route('**/motion-probe.svg*', async (route) => {
+    requests.push(route.request().url());
+    await route.abort();
+  });
+  const paths = `
+    <path id="route-local" d="M0 0 L80 0" fill="none"/>
+    <circle id="dot-local" r="2"><animateMotion dur="2s" repeatCount="indefinite"><mpath href="#route-local"/></animateMotion></circle>
+    <circle id="dot-remote" r="2"><animateMotion dur="2s"><mpath href="/motion-probe.svg#p"/></animateMotion></circle>
+  `;
+  await openArticle(page, MARKDOWN.replace('</svg>', paths + '</svg>'));
+  const local = page.locator('.vditor-ir #dot-local mpath');
+  await expect(local).toHaveAttribute('href', '#route-local');
+  await expect(page.locator('.vditor-ir #dot-remote mpath')).toHaveCount(0);
+  await expect(page.locator('.wechat-preview-article-shell mpath')).toHaveCount(0);
+  const source = page.getByRole('button', { name: '源码模式', exact: true });
+  await source.click();
+  await expect(page.locator('.cm-content')).toContainText('#route-local');
+  await source.click();
+  await expect(local).toHaveAttribute('href', '#route-local');
+  await expect(page.locator('.vditor-ir #dot-remote mpath')).toHaveCount(0);
+  const distance = await local.evaluate((node) => {
+    const svg = node.closest('svg')!;
+    const dot = node.closest('circle')!;
+    svg.pauseAnimations();
+    svg.setCurrentTime(0);
+    const start = dot.getCTM()!.e;
+    svg.setCurrentTime(1);
+    return dot.getCTM()!.e - start;
+  });
+  expect(distance).toBeGreaterThan(20);
+  expect(requests).toEqual([]);
+});

@@ -79,7 +79,7 @@ documentViewMode 检测文件类型与原生 HTML table
      ↓
      按 Word 导出 PresetConfig 映射真实 A4、页边距、标题、正文、表格和图片宽度
      ↓
-     将渲染结果按 A4 内容高度分页；长 HTML table 按行拆页并重复 thead
+     依 A4 内容高度分页，表格按跨行单元格连接的行组拆页并重复 thead
      ↓
      保留 A4 CSS 尺寸并按右侧面板宽度整体缩放；导出按钮和预设选择器仅在面板内显示
 
@@ -110,7 +110,7 @@ htmlTableBlockService.ts 先切分完整 HTML table block，忽略 fenced code
   ↓
 word/parser.ts 解析非表格 Markdown 片段，并把 HTML table block 交给表格转换链路
   ↓
-htmlTableModel.ts 解析原生 HTML table 的 rows / cells / rowspan / colspan / section
+htmlTableModel.ts 按所属行组解析合并单元格。rowspan=0 延伸至本组末行，过长跨度截到组末，列跨度使用 DOM 已规范化的 colSpan
   ↓
 word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 parser 处理分隔行和转义管道
 ```
@@ -121,7 +121,8 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 | 文件 | 职责 |
 |------|------|
-| `fileService.ts` | 封装 Tauri dialog、桌面端后端文档读写命令与浏览器 fallback，提供 openFile / saveFile / saveFileAs |
+| `fileService.ts` | 封装打开、保存和另存为。取得目标路径后，在本窗口按路径串行准备图片和写入正文。取消选择或准备阶段失效时返回原文件对象 |
+| `sessionStore.ts` | 保存和读取各窗口的 v1 快照，按可恢复性控制大小。存储失败返回 false，由 `useSession` 通知状态栏 |
 | `fileWatchService.ts` | 订阅 Rust `watch_path` 监听层 emit 的 `watch:changed` / `watch:error` 事件，懒加载 Tauri event listener、解析载荷并分发给前端监听器；非 Tauri 运行时（浏览器 / 测试）自动 no-op（ISS-162） |
 | `tabWindowService.ts` | 多窗口 tear-off / merge-back 的 IPC 封装：`create_tab_window` / `update_tab_window_tabs` / `close_tab_window` invoke + `tab:tear-off` / `tab:merge-back` / `tab:drop-requested` / `session:full-sync` / `window:closed` 事件订阅；懒监听 + 幂等 + payload 校验 + 非 Tauri 短路（ISS-164 / DEC-102） |
 | `fileDrop.ts` | 过滤可拖入打开的 Markdown / HTML / Word 文件路径 |
@@ -142,11 +143,11 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 | `feedbackService.ts` | 组装完整反馈 Markdown 与 GitHub 预填链接；诊断日志由独立反馈页在用户点击时采集快照，预填超限整段省略日志并返回状态，完整文件导出不截断；不直接提交或自动上传 |
 | `i18n.ts` | 轻量多语言字典，提供中文、英文、日文，第一阶段覆盖设置导航、关于页、顶部栏和 Word 预览核心文案 |
 | `licenseService.ts` | 额外槽位授权抽象层：本地内测码验证、本地授权缓存、未来在线激活、在线校验、撤销/停用均通过该层封装 |
-| `sanitizeService.ts` | DOMPurify HTML 清洗；`sanitizeWithSmil` 用独立实例的元素钩子在属性移除前拒绝危险动画，共用于主 IR、Markdown 预览及公众号 HTML 管线；目标属性采用绘图白名单，动画引用和值限定为安全颜色和本地绘图引用。docx 预览沿用基础 HTML 白名单 |
+| `sanitizeService.ts` | 使用独立 DOMPurify 实例检查动画目标和值。主 IR 与 Word 预览中的 `mpath` 仅接受文档内片段引用，公众号 HTML 白名单不含该元素。DOCX 阅读预览使用基础 HTML 白名单 |
 | `docxPreviewService.ts` | 按需加载 mammoth，将 docx 转换为已清洗 HTML |
 | `wordPreviewArtifactService.ts` | 按需加载 Vditor，将当前 Markdown 渲染为 Word 纸张预览使用的快速 HTML（DEC-119 / DEC-120 之后已迁移到 RenderCoordinator，本文件保留其作为对外稳定 API，内部实现走 coordinator） |
 | `renderCoordinator.ts` | DEC-120 富媒体统一渲染协调器：`createRenderCoordinator()` 工厂 + `renderMarkdownArtifact(source, options)` 契约；generation 单调递增，旧 generation 完成被丢弃；AbortSignal 让当前 generation resolve 为 aborted artifact；MutationObserver 等待 `.language-mermaid` SVG / `.language-math` KaTeX 终态而非依赖 `after()` / `data-render="1"`；5s 软超时返回 timeout diagnostics。统一接管 `wordPreviewArtifactService` / `WechatPreviewPane` / `WordPaperPreviewPane` 的静态 HTML 链路。Phase 0 / 1 红测试 4 vitest + 3 Playwright 全部转绿 |
-| `imageAssetService.ts` | DEC-121 受管图片资源服务：sha-256 hash 去重（jsdom 降级 FNV-1a 兜底）+ `sanitizeFileName` / `resolveAssetFileName` 纯函数；`ImageAssetStore` pending↔persisted state machine；object URL 与相对路径切换。Phase 3 后续由 Rust 侧 `protocol-asset` feature + persisted-scope 完成实际落盘 |
+| `imageAssetService.ts`、`imageAssetPersistenceService.ts` | 按内容在窗口内复用图片字节，按文档记录实际文件名。保存时通过 Rust 写入资源并替换临时链接 |
 | `tocService.ts` | ISS-186 / DEC-128 统一标题模型：按行解析 Markdown ATX 标题并排除 fenced code；为源码模式提供字符位置；把 TOC 顺序绑定到 Vditor 的真实 Markdown 标题 DOM，排除 HTML / 图表 preview heading；按距离选择即时或短平滑滚动 |
 | `wordExportService.ts` | 按需加载 Word 导出转换链路并写入 .docx 文件 |
 
@@ -158,12 +159,12 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 | `WysiwygEditorPane.tsx` | Vditor IR 即时渲染编辑器，所有 Markdown / HTML 文档的默认主编辑体验（ISS-155 落地后成为唯一默认）；当前块显示 Markdown 标记，非当前块保持预览观感；含 `rowspan/colspan` 的复杂表格自动打 `contenteditable=false` + `data-folia-locked="table"`，hover 注入"查看原貌"按钮触发 AppLayout viewer 状态，输入回调对比 `classifyHtmlTableBlocks` 自动恢复被改动的复杂表 |
 | `HtmlTableViewerOverlay.tsx` | 复杂表格"查看原貌"独立 overlay：渲染 `createHtmlReadingPreviewHtml(block.html)` 的忠实 HTML，ESC / 关闭按钮 / 点击遮罩三种关闭路径（ISS-155 新增） |
 | `HtmlPresentationPane.tsx` | HTML 演示模式主视图：用 sandbox iframe 运行 `.html/.htm` 文件内容，提供上一页、下一页和返回阅读预览操作；ISS-155 落地后入口收紧为只对 `.html/.htm` 触发 |
-| `WordPaperPreviewPane.tsx` | 按需打开的 Word 多页纸张预览，包含启用预设弹出选择器、面板内导出按钮、A4 分页、长 HTML 表格按行拆页和整体缩放 |
+| `WordPaperPreviewPane.tsx` | 按需加载 Word 预览，管理导出预设、A4 分页、表格行组和纸张缩放 |
 | `WechatPreviewPane.tsx` | 按需打开的 HTML 预览面板，保留旧文件名作为兼容层；负责 Vditor 渲染、当前 HTML 预设预览、复制到公众号编辑器和导出 HTML |
 | `Toolbar.tsx` | 工具栏：打开 / 保存 / 另存为 / 源码模式 / Word 预览 / HTML 预览 / 下载完成后的重启更新 / 设置 |
 | `FloatingToc.tsx` | 默认浮动大纲：标题层级刻度、横条 hover / click / focus 展开、面板内固定 / 取消固定 / 关闭、固定态“总是固定大纲”偏好、点击跳转和当前标题高亮 |
 | `LicenseSection.tsx` | Settings / 授权页面：输入内测码、显示授权状态和可用自定义预设槽位数 |
-| `StatusBar.tsx` | 底部状态栏：文件路径 + dirty 标记 |
+| `StatusBar.tsx` | 展示路径、修改和恢复状态，提供复制完整路径、另存及处理外部修改的入口 |
 
 ### app/
 
@@ -179,7 +180,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 - CodeMirror 编辑器通过 `React.lazy()` 拆分，仅在用户点击“源码模式”时加载。
 - 源码模式布局要求 CodeMirror wrapper 被主内容区高度约束，滚动只发生在 `.cm-scroller`，避免长文档把编辑器撑高后被外层裁剪。
 - 稳定 HTML 阅读预览通过 `React.lazy()` 拆分，仅在检测到原生 HTML table、`.html` 文件或后续明确需要阅读预览时加载。
-- Word 纸张预览组件通过 `React.lazy()` 拆分，仅在用户点击“Word 预览”时加载；输入内容使用 debounce 更新预览，A4 页面使用真实 CSS 尺寸后分页，长 HTML 表格按 `tr` 分片，并整体缩放到右侧面板。
+- Word 纸张预览组件通过 `React.lazy()` 按需加载。输入后防抖更新预览，按真实 A4 CSS 尺寸分页，再整体缩放到右侧面板。
 - 自定义导出预设、内置预设停用状态和语言设置只保存在 localStorage 中；Settings / Word 导出通过空槽位导入 JSON，并仅在预设库中显示可放大的单页纸预览；Settings / HTML 导出通过空槽位导入 CSS / JSON 预设文件，应用启动仅读取轻量设置对象，不加载 Word 导出转换链路。
 - 额外槽位授权状态按轻量本地缓存读取；启动时不得同步阻塞网络校验。内测码只用于开启本机额外自定义槽位；未来在线授权只在用户主动激活、手动刷新授权或后台空闲校验时触发。
 - Word 预览前通过 `markdownFeatureDetector` 做内部特征探测：当文档只包含 Mermaid、math、Graphviz、Markmap 等由 Vditor 自渲染的 fenced code 时，禁用普通代码高亮脚本加载；检测到普通代码块时仍启用 highlight.js。
@@ -239,44 +240,23 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
   - `AppLayout` 为所有已打开标签注册监听。收到修改事件后按原标签和文件快照回填。检测到外部修改且有未保存编辑时按标签记录冲突，暂停其自动保存，包括已进入准备阶段、尚未发起的文档写入。忽略仅收起提示。显式重载成功、手动保存成功或离开原路径后解除自动保存限制。
 - **依赖**：`notify = "6"`（实际解析到 6.1.1）。当前 v6 的 `Config` 不暴露 `follow_symlinks` 字段（v7 才加入），软链环卡死由各平台后端默认安全处理（macOS FSEvents / Linux inotify 自身不跟随）；黑名单 + 平台默认行为 + 跨平台单测共同构成防御链。
 
+## 文档保存与会话恢复
+
+- Vditor 的 `input` 回调有延迟。编辑器跟踪未上报的用户输入，失焦、保存、切换模式、关闭和页面离开前同步读取正文。程序性回填仍受写入代次和文档 ID 保护。
+- 两种编辑器均按标签 ID 挂载，旧文档的撤销栈和延迟回填不能进入另一标签。滚动位置按标签缓存在本窗口，恢复时等待连续两帧稳定，以覆盖 CodeMirror 实测行高后的滚动调整。
+- `AppLayout` 为手动保存、另存为、自动保存和关闭确认传入目标标签的文件快照。选择路径后，`fileService` 为相同路径串行执行准备和写入，其他路径可以并行。自动保存发现外部冲突会在提交前退出。写入返回时先接收其间的输入，仅在标签 ID 和文件对象都匹配时更新保存状态。Word 导出也在读取正文前同步输入。
+- `sessionStore` 的单标签阈值为 262,144 个 UTF-16 码元，单份快照的 JSON 上限为 2,097,152 个码元。仅已保存、有路径且路径有效的文档可以省略正文。超出总量时优先缩减大标签，按各标签实际序列化长度差计算，无需逐个重写全部 JSON。浏览器配额不足时再尝试只保留可重读文件的路径与元数据。
+- 无路径、未保存或路径无效的草稿优先保留。若这些数据仍超出总量，尽量复用同标签同路径的旧副本，同时更新其余标签并报告失败。状态栏提示出现时，最新草稿可能只在内存中。
+- DOCX 转换结果不写入快照，恢复时重新转换。被省略正文的标签以 `draftPersisted=false` 标记，重读前不能将空占位写回。重读失败标记路径无效，本次不循环重试。具有有效正文但原路径已失效的文档可另存。
+
 ## 多窗口架构（ISS-164 / DEC-102）
 
-- **目标**：把 tab 从主窗口拖出到独立窗口（tear-off），从独立窗口拖回主窗口（merge-back），独立窗口可容纳多 tab。
-- **多窗口**：
-  - 独立窗口由 Rust `create_tab_window(label, initial_tab_ids)` 通过 `WebviewWindowBuilder` 创建，URL `index.html?mode=tab-window&label=...`。前端检测 `mode` query 渲染独立窗口版（隐藏主窗口专属 UI；MVP 沿用同一 `AppLayout`，由 useSession 自适应）。
-  - 主窗口关闭 = 应用退出（Tauri 默认行为）。独立窗口关闭 = 主窗口回收残余 tab（见下）。
-- **session 方案 1（YAGNI，DEC-102）**：
-  - 保持前端 `useSession`（useReducer + localStorage）权威，**不**把 session 移到 Rust 端（避免 scope 蔓延；后续 ISS，方案 3）。
-  - 窗口间通过 Tauri event bus 同步：
-    - `tab:tear-off { tabId, sourceLabel }`：源窗口拖出 tab 时 emit。
-    - `tab:merge-back { tabId, sourceLabel, targetLabel, tab }`：源窗口主动 emit，**payload 直接携带完整 tab** 避免 last-write-wins 时序竞争；目标窗口 `dispatch receiveTab`。
-    - `tab:drop-requested { tabId, sourceLabel, targetLabel }`：HTML5 drop 触发点，目标 emit 给源，让源主动发起 merge-back。
-    - `session:full-sync { requester, session }`：独立窗口启动拉全量；主窗口响应回包。
-    - `window:closed { label, remainingTabIds }`：独立窗口关闭时 Rust emit，主窗口 `dispatch windowClosed` 收回。
-  - Rust 只追踪 `HashMap<label, Vec<tabId>>`（`AppState::tab_windows`）用于关闭时回收，不持有 tab 内容。
-- **Rust commands**：
-  - `create_tab_window(label, initial_tab_ids)`：label 校验走 `is_valid_tab_window_label`（`[a-zA-Z0-9_-]{1,64}`）；已存在 label 时复用并 focus；URL 用内联 `urlencode` 编码。
-  - `update_tab_window_tabs(label, tab_ids)`：前端 session 变化时同步 Rust 状态。
-  - `close_tab_window(label)`：merge-back 后让源窗口走 close 路径，触发 `window:closed` 兜底。
-  - `.on_window_event(CloseRequested)` 集中监听所有窗口，识别 `label != "main"` 的独立窗口并 emit `window:closed`。
-- **前端 IPC 封装（`src/services/tabWindowService.ts`）**：
-  - 暴露 `tearOffTabToWindow` / `mergeBackTab` / `requestMergeBack` / `broadcastFullSync` / `syncWindowTabIds` / `closeTabWindow` / `detectCurrentWindowLabel` / `makeTabWindowLabel`。
-  - 事件监听 `onTabTearOff` / `onTabMergeBack` / `onTabDropRequested` / `onSessionFullSync` / `onWindowClosed`：懒注册 + 幂等 + payload 校验 + 非 Tauri 短路。
-  - 单测：`src/services/tabWindowService.test.ts` 覆盖 27 个用例（监听 / emit / 反注册 / 常量 / invoke 失败 warn）。
-- **拖拽 UX（ISS-164 MVP）**：
-  - HTML5 drag：`TabBar` 每个 tab `draggable=true`（占位标签除外），dragstart 写 `application/x-folia-tab` MIME + JSON payload `{ tabId, sourceLabel, dirty }`。
-  - 兜底按钮：每个 tab 右侧「弹出此标签」按钮（`data-tab-tear-off`），鼠标中键 / 触控屏 / 拖拽失败时可用；接入 i18n 三语。
-  - merge-back：目标窗口 tab bar `dragover` + `drop` 触发 `requestMergeBack`，源窗口 `useSession` 监听 `onTabDropRequested` 后主动 `mergeBackTab`，目标再 `receiveTab`。
-- **dirty tab 处理**：
-  - 拖出 / 合并 dirty tab 复用 `closeTab` 的 `confirmDirty` 回调（`window.confirm`）。
-  - 独立窗口被关时若残留 dirty tab，主窗口 `windowClosed` action 默默收回（本期不弹对话框，避免与「未保存」流程耦合；后续 ISS 提供专门 dirty-confirm 对话框）。
-- **不在本期范围**：
-  - 跨独立窗口拖 tab（独立 A → 独立 B）。
-  - 拖到 tab bar 精确 drop index（中间位置插入）。
-  - session 移到 Rust 端权威（方案 3）。
-  - 独立窗口位置 / 大小记忆。
-  - macOS WKWebView HTML5 drag 行为差异实测（由开发者本地 `npm run etv:run` 复测）。
-- **依赖 / 权限**：`capabilities/default.json` 增加 `core:webview:allow-create-webview-window` / `core:webview:allow-webview-close` / `core:window:allow-close` / `core:event:default`，`windows` 含 `tab-window-*` glob。
+- `useSession` 管理各窗口的标签。主窗口沿用 `folia.session.v1`，独立窗口使用 `folia.session.v1.window.<label>`。每个窗口只修改自己的快照，正常编辑防抖 800 ms，页面离开时同步保存。
+- `TabBar` 有至少两个标签时可拖出非占位标签。创建独立窗口前先按目标 label 备份待移交标签，再调用 `create_tab_window`。无可用快照则保留原标签。发送期间暂时移除原编辑入口，失败时只还原这一个标签。接收窗口由 URL 取得 label 和 tabIds，旧版交接回退时仅选取指定 ID。
+- 向已有窗口拖放时，目标通过 `tab:drop-requested` 通知源窗口，源窗口通过 `tab:merge-back` 携带完整标签。窗口内尚有临时图片引用时，需先保存对应文档。Rust 只跟踪独立窗口的标签 ID，列表发生变化才调用 `update_tab_window_tabs`。
+- Rust 拦截 `CloseRequested` 并发送 `request:confirm-close`。前端逐一询问未保存标签，确认后写入快照并调用 `confirm_close`。明确放弃的无路径内容不再恢复，有原件的标签仅保留重读信息。后续退出事件不能再用关闭前的状态覆盖结果。
+- 独立窗口销毁前通过 `window:closed` 告知主窗口剩余 ID。主窗口从对应快照回收标签。异常退出时下次启动使用 `getAllWindows` 排除仍存活的窗口，查询失败保留原快照。合并结果写入成功并且原串未变时才清理已接收的备份。
+- 回收标签时若主窗口已有同 ID 的另一版正文，独立窗口中的不同草稿以新 ID、无路径副本保留，避免两个版本自动写入同一文件。前端 IPC 封装见 `src/services/tabWindowService.ts`，窗口权限范围见 `src-tauri/capabilities/default.json`。
 
 ## 富媒体统一渲染管线（DEC-119 / DEC-120 / DEC-121）
 
@@ -318,33 +298,14 @@ ISS-156 / 168 / 169 / 176 / 177 / 178 / 63 在 2026-06 至 2026-07 一个月内�
 
 ### 主 IR 输入路径（DEC-118 继承 + DEC-119 增量）
 
-主 IR（WysiwygEditorPane 的 Vditor IR）仍走 DEC-118 修复路径：`sanitizeIrDom` + `rerenderAsyncCodeBlocks`。DEC-119 在 `input()` 回调里追加 `resolveLocalImages(irParent, filePath)`，让用户粘贴 / 拖入的相对路径图片无需重开即可显示。主 IR 块级 generation 调度的性能优化留给独立 PR（不强制走 coordinator，避免 caret / focus 失稳风险）。
+主 IR 使用 `sanitizeIrDom` 清洗并通过 `resolveLocalImages` 解析相对图片。异步代码渲染只操作 `.vditor-ir__preview` 内的副本。Mermaid 等渲染器生成的节点和错误提示不会写进可编辑代码。
 
-### 受管图片资源（DEC-121 / Phase 3 前端骨架）
+### 受管图片资源（DEC-119 / DEC-121）
 
-```
-图片源（选择 / 粘贴 / 拖入）
-   ↓ bytes + mime
-ImageAssetStore.registerPending(bytes, desiredName, mime)
-   ├─ sha-256 hash 去重（已存在则返回旧 asset）
-   ├─ sanitizeFileName + resolveAssetFileName 找唯一名
-   └─ 创建 object URL（Blob）
-   ↓
-state = 'pending'；Markdown 插入为 `![alt（待落盘）](objectUrl)`
-   ↓
-首次保存 / 另存为时（Tauri fs 写盘）
-   ↓
-markPersisted(hash) → state = 'persisted'
-   ↓
-重新插入为 `![alt](./<docBase>.assets/<fileName>)`
-```
-
-Phase 3 后续工作（不在本期）：
-- ❌ Rust `protocol-asset` feature + persisted-scope + 受控路径授权接口
-- ❌ Vditor toolbar 图片插入命令接入（Vditor 默认 upload handler 把剪贴板图片读为 Base64 data URI，需要由 folia 拦截）
-- ❌ 首次保存 / 另存为时实际落盘 + Markdown 改写为相对路径
-- ❌ 跨平台路径 canonicalize（POSIX / Windows / UNC / 外置盘）
-- ❌ 资源失败映射 `not-found / scope-denied / blocked-scheme / decode-failed / too-large / unsupported-mime` 的 UI 占位 + diagnostics
+1. 粘贴、拖入或选择图片时，`ImageAssetStore` 在窗口内按内容去重。对应文档尚无落盘记录时，Markdown 使用带「待落盘」标记的临时图片链接。
+2. 选定保存路径后，只处理当前正文引用的图片。Rust 的 `write_managed_asset` 在同目录的 `<文档名>.assets/` 中排他创建文件，重名时追加序号并返回实际文件名。
+3. 前端按目标文档记录文件名，将相对链接中的空格等特殊字符编码，再写一次正文。写入失败保留修改状态。重试同一路径会复用已成功的图片。原有相对链接和远程链接不自动迁移。
+4. 图片字节仅在当前窗口内存中保留。恢复后发现已失效的待落盘标记会停止保存并提示重新插图。图片成功而正文失败时可能留下未引用的文件。
 
 ### 失败诊断结构
 

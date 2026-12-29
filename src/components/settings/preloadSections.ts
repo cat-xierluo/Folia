@@ -6,9 +6,6 @@
 // expects: `{ default: Component }`. The import side-effect is what warms
 // the corresponding chunk in the browser cache.
 
-export const preloadGeneralSection = () =>
-  import('./GeneralSection').then((module) => ({ default: module.GeneralSection }));
-
 export const preloadEditorSection = () =>
   import('./EditorSection').then((module) => ({ default: module.EditorSection }));
 

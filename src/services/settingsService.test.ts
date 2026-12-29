@@ -83,6 +83,19 @@ describe('settingsService', () => {
     localStorage.clear();
   });
 
+  it('状态栏路径样式默认、持久化及非法值归一化', () => {
+    expect(getSettings().statusBarPathStyle).toBe('middle');
+    for (const style of ['middle', 'basename', 'full'] as const) {
+      expect(updateSettings({ statusBarPathStyle: style }).statusBarPathStyle).toBe(style);
+      expect(getSettings().statusBarPathStyle).toBe(style);
+    }
+    for (const invalid of ['garbage', null, 1, {}]) {
+      localStorage.setItem('folia-settings', JSON.stringify({ statusBarPathStyle: invalid }));
+      expect(getSettings().statusBarPathStyle).toBe('middle');
+      expect(updateSettings({ statusBarPathStyle: invalid as never }).statusBarPathStyle).toBe('middle');
+    }
+  });
+
   it('returns defaults when persisted settings are missing or invalid', () => {
     expect(getSettings().exportPresetId).toBe('legal');
     expect(getSettings().autoUpdateCheck).toBe(true);

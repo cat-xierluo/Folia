@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isAlreadyNotifiedFileError, openPath, saveFile } from './fileService';
+import { isAlreadyNotifiedFileError, openPath, saveFile, saveFileAs } from './fileService';
+import { createEmptyFile } from '../types/document';
 import type { OpenedFile } from '../types/document';
 
 const tauriCoreMock = vi.hoisted(() => ({
@@ -164,6 +165,65 @@ describe('fileService', () => {
     expect(tauriFsMock.writeTextFile).not.toHaveBeenCalled();
     expect(saved.dirty).toBe(false);
     expect(saved.lastSavedContent).toBe('# 修改后');
+  });
+
+  for (const save of [saveFile, saveFileAs]) {
+    it(`${save.name} 选好路径才准备图片，正文只写一次且与保存基线相同`, async () => {
+      Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+      const file = { ...createEmptyFile(), path: save === saveFile ? '' : '/tmp/原稿.md', dirty: true, content: '![](blob:tmp)' };
+      const content = '![](./新稿.assets/图.png)';
+      const prepare = vi.fn().mockResolvedValue(content);
+      dialogMock.save.mockResolvedValueOnce('/tmp/新稿.md');
+      tauriCoreMock.invoke.mockResolvedValue(undefined);
+      const saved = await save(file, prepare);
+      expect(prepare).toHaveBeenCalledWith('/tmp/新稿.md');
+      expect(tauriCoreMock.invoke).toHaveBeenCalledTimes(1);
+      expect(tauriCoreMock.invoke).toHaveBeenCalledWith('write_opened_document', { path: '/tmp/新稿.md', content });
+      expect(saved).toMatchObject({ path: '/tmp/新稿.md', name: '新稿.md', dirty: false, content, lastSavedContent: content });
+      expect(file.content).toBe('![](blob:tmp)');
+    });
+  }
+
+  it('取消有原路径的另存为时不准备图片、不写回原稿', async () => {
+    const file = { ...createEmptyFile(), path: '/tmp/原稿.md', dirty: true };
+    const prepare = vi.fn();
+    dialogMock.save.mockResolvedValueOnce(null);
+    expect(await saveFileAs(file, prepare)).toBe(file);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(tauriCoreMock.invoke).not.toHaveBeenCalled();
+    expect(tauriFsMock.writeTextFile).not.toHaveBeenCalled();
+  });
+
+  it('图片准备失败不写入临时地址', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    const file = { ...createEmptyFile(), path: '/tmp/原稿.md', dirty: true, content: '![](blob:tmp)' };
+    const prepare = vi.fn().mockRejectedValue(new Error('图片未写入'));
+    await expect(saveFile(file, prepare)).rejects.toThrow('图片未写入');
+    expect(tauriCoreMock.invoke).not.toHaveBeenCalled();
+    expect(file.dirty).toBe(true);
+  });
+
+  it('同路径的两个保存按请求顺序准备并写入，不同路径可同时保存', async () => {
+    const target = { ...createEmptyFile(), path: '/tmp/并发.md', content: '初稿' };
+    const events: string[] = [];
+    let release!: (content: string) => void;
+    const ready = new Promise<string>((resolve) => { release = resolve; });
+    tauriFsMock.writeTextFile.mockImplementation(async (_path, content: string) => { events.push(content); });
+    const first = saveFile(target, async () => { events.push('处理图片'); return ready; });
+    const second = saveFile({ ...target, content: '定稿' });
+    await saveFile({ ...target, path: '/tmp/另案.md', content: '另案' });
+    const before = [...events];
+    release('初稿');
+    await Promise.all([first, second]);
+    expect(before).toEqual(['处理图片', '另案']);
+    expect(events).toEqual(['处理图片', '另案', '初稿', '定稿']);
+  });
+
+  it('前一次写入失败不阻断排队中的重试', async () => {
+    const target = { ...createEmptyFile(), path: '/tmp/失败.md', content: '草稿' };
+    tauriFsMock.writeTextFile.mockRejectedValueOnce(new Error('磁盘满')).mockResolvedValueOnce(undefined);
+    const results = await Promise.allSettled([saveFile(target), saveFile(target)]);
+    expect(results.map((r) => r.status)).toEqual(['rejected', 'fulfilled']);
   });
 
   it('shows a native prompt when the backend rejects an oversized file', async () => {

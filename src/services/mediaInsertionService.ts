@@ -9,7 +9,7 @@
  *
  * 不实现：
  * - Vditor 内部的 paste / drop / drag 事件拦截（属于 WysiwygEditorPane 适配）
- * - 实际的 fs 落盘（属于 Tauri Rust 侧 phase 3 后段）
+ * - 实际的 fs 落盘（由 imageAssetPersistenceService 调用 Tauri 命令）
  * - 远程 URL / data URI 处理（属于 ResourceResolver，本期未实现）
  *
  * 用法（外部适配示例）：
@@ -35,8 +35,7 @@ export interface MediaInsertionInput {
 /**
  * ISS-211：插入时的文档上下文。同内容 hash 的资产曾被文档 A 落盘
  * （state=persisted）后，再插入文档 B 时不能沿用 A 的相对路径——
- * 必须按 B 的文档路径重算 `<B 基名>.assets/<file>`。未传 docPath
- * 时维持旧行为（空 base），保证向后兼容。
+ * 等 B 完成写入后使用分配给它的真实相对路径。未命名文档同样先用临时地址。
  */
 export interface MediaInsertionOptions {
   docPath?: string;
@@ -63,10 +62,11 @@ export async function registerImageAsset(
   const safeName = sanitizeFileName(input.desiredName || 'image');
   const alt = (input.altText ?? safeName).slice(0, 200);
   const asset = await store.registerPending(input.bytes, safeName, input.mime);
-  // ISS-211：persisted 资产按当前文档重算相对路径；pending 资产走 blob:
-  // 通道，docBaseName 无意义，传空保持原语义（保存时由 persist 流程改写）。
-  const docBaseName = options?.docPath ? deriveDocBaseName(options.docPath) : '';
-  return store.insertForMarkdown(asset, docBaseName, alt);
+  // 只有在本路径已经写过的图片才能直接生成相对链接。跨文档时仍用唯一的
+  // 临时地址，避免把目标中原有的同名图片和待插入图片混在一起改写。
+  const path = options?.docPath;
+  const fileName = path && asset.savedNames?.get(path);
+  return store.insertForMarkdown(asset, path && fileName ? deriveDocBaseName(path) : '', alt, fileName);
 }
 
 /**

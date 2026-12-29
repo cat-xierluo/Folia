@@ -175,6 +175,8 @@ type PreviewFontSettings = {
   previewHeadingCustomFont: string;
 };
 
+export type StatusBarPathStyle = 'middle' | 'basename' | 'full';
+
 export interface AppSettings {
   // 通用
   autoSave: boolean;
@@ -227,6 +229,7 @@ export interface AppSettings {
   /** ISS-191：已停用的自定义主题 id（内置主题不允许停用）。 */
   disabledThemePresetIds: string[];
   zoomLevel: number;
+  statusBarPathStyle: StatusBarPathStyle;
 }
 
 const defaults: AppSettings = {
@@ -267,6 +270,7 @@ const defaults: AppSettings = {
   customThemePresets: [],
   disabledThemePresetIds: [],
   zoomLevel: 100,
+  statusBarPathStyle: 'middle',
 };
 
 function readStoredSettings(): Partial<AppSettings> {
@@ -288,6 +292,10 @@ function normalizeCustomExportPresets(value: unknown): CustomPresetRegistry {
     }
   }
   return result as CustomPresetRegistry;
+}
+
+function normalizeStatusBarPathStyle(value: unknown): StatusBarPathStyle {
+  return value === 'basename' || value === 'full' ? value : 'middle';
 }
 
 function normalizeLocale(value: unknown): AppLocale {
@@ -777,6 +785,7 @@ export function getSettings(): AppSettings {
       previewLatinCustomFont: normalizeCustomFontName(stored.previewLatinCustomFont),
       previewHeadingCustomFont: normalizeCustomFontName(stored.previewHeadingCustomFont),
       tocAlwaysPinned: stored.tocAlwaysPinned === true,
+      statusBarPathStyle: normalizeStatusBarPathStyle(stored.statusBarPathStyle),
     };
   } catch {
     return { ...defaults };
@@ -848,6 +857,10 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     themeId: normalizeThemeId(requestedThemeId, customThemePresets, disabledThemePresetIds),
     license,
     tocAlwaysPinned: (patch.tocAlwaysPinned ?? current.tocAlwaysPinned) === true,
+    statusBarPathStyle: normalizeStatusBarPathStyle(
+      Object.prototype.hasOwnProperty.call(patch, 'statusBarPathStyle')
+        ? patch.statusBarPathStyle : current.statusBarPathStyle,
+    ),
   };
   localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
   emitSettingsChanged(merged);
