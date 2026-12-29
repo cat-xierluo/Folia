@@ -342,6 +342,13 @@
 
 - **发现:** PR #148 review MINOR-1:降级恢复 tab 带 dirty=true 时,重读 effect(异步)与 autosave 800ms 定时器有竞态,重读超 800ms 理论可清空磁盘文件。main 既有同类窗口(ISS-42),#148 扩大暴露面;docx 免疫。修法推荐抑制 autosave(重读窗口)或重置 dirty,验收见 Issue #149。
 
+### Rust 运行时依赖安全补丁（2026-12-29 安全专项）
+
+- **依据：** 使用 RustSec 官方公告库 2026-12-29 快照 `a55cc7f` 与 Cargo semver 本地匹配 573 个锁定 registry 版本的 145 条相关公告；版本命中 37 条（21 vulnerability、6 unsound、10 unmaintained）。反向图确认 serde_json 为直接/IPC 依赖，rustls / webpki / url 进入 updater 与平台运行时；不将版本命中直接等同可利用漏洞。
+- **范围：** 仅锁文件十个窄补丁版本：serde_json、rustls、rustls-webpki、webpki-root-certs、url、cookie、anyhow、event-listener、rustix 及随 URL 的 form_urlencoded。保留原 Windows 依赖边，不改 Tauri/plugin 版本、不扩大权限、不碰已有 PR 的代码。
+- [x] 同一 RustSec 快照复核：命中 37→23（vulnerability 21→10、unsound 6→3、unmaintained 10 不变），消除 14 条匹配，无新增。剩余多项需 Tauri/plist 等上游版本协同，不混入本次窄补丁。Windows updater 的 zip 解包发生在 updater 签名校验后的正常下载链路；Mac 图不含 zip/rkyv，quick-xml 由 plist 引入；未证明这些公告的实际攻击可达性。
+- [x] 最终锁文件经 macOS 与 x86_64 Windows 的 Cargo metadata --locked 解析通过；macOS Rust 95 项、cargo check、typecheck、严格 lint、Vitest 86 文件 / 1113 项、生产 build（最大 JS chunk 372.77 kB）通过；临时已有 Chromium 1255 布局 E2E 58/58。未实测 Windows 编译/安装或真实 updater 网络流程，CI 待回执，未合并。
+
 ### 收口 / 演进类
 
 #### ✅ ISS-230 应用内反馈指引（Issue #187 轻量版；外部建议 2026-10-19，maintainer 拍板不做后端收件箱；PR #191 已合并 bbedaf1；已随 v0.8.3 发布（2026-10-20））

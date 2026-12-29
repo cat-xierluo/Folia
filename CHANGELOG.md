@@ -4,6 +4,10 @@ All notable changes of this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- 更新 JSON 解析、TLS / 证书验证、URL 解析等核心 Rust 依赖的安全补丁版本，保留现有平台依赖图。
+
 ### Fixed
 
 - 同一文件打开多个标签时，外部修改会刷新没有本地编辑的标签，并分别提示有未保存内容的标签，暂停其自动保存。
