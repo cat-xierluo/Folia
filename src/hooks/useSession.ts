@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import type { OpenedFile } from '../types/document';
 import { createEmptyFile } from '../types/document';
 import type { Tab, EditorMode, RightPanelMode } from '../types/session';
-import { sessionReducer, bootstrapSessionForWindow, sessionForWindowClose, newTabId } from './sessionReducer';
+import { sessionReducer, bootstrapSessionForWindow, sessionForWindowClose, newTabId, needsRecovery } from './sessionReducer';
 import { acceptTabTransfer, awaitTransferReceipt, clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot, TransferUnconfirmedError } from '../services/sessionStore';
 import {
   closeTabWindow,
@@ -121,8 +121,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     if (raw === null || recovered.current.get(label) === raw) return;
     const snapshot = loadSession(label);
     const incoming = snapshot.tabs.filter((tab) => !tab.isPlaceholder && (
-      tab.file.dirty || (!tab.file.path && !!tab.file.content) ||
-      (remaining ? remaining.includes(tab.id) : reopenLastFile)
+      needsRecovery(tab) || (remaining ? remaining.includes(tab.id) : reopenLastFile)
     ));
     if (incoming.length === 0 && !snapshot.transferBackups?.length) {
       clearSession(label, raw);

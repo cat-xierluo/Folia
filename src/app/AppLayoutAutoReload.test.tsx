@@ -524,11 +524,11 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
     expect(sessionState.tabs[0].file.content).toBe('后来输入');
   });
 
-  it('#227: 自动保存已开始准备时检测到外部修改，不写回磁盘', async () => {
+  it.each(['自动', '手动'])('#227: %s保存已开始准备时检测到外部修改，不写回磁盘', async (mode) => {
     const path = '/Users/demo/conflict.md';
     const { saveFile } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
     fileServiceMock.saveFile.mockImplementationOnce(saveFile);
-    localStorage.setItem('folia-settings', JSON.stringify({ autoSave: true }));
+    localStorage.setItem('folia-settings', JSON.stringify({ autoSave: mode === '自动' }));
     activateTab(path, true, '未保存草稿');
     let finishPreparation: (result: { replacements: []; failures: [] }) => void = () => {};
     persistMock.persistPendingImageAssets.mockImplementationOnce(
@@ -540,7 +540,8 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
       await flushPromises();
     });
     await act(async () => {
-      vi.advanceTimersByTime(800);
+      if (mode === '自动') vi.advanceTimersByTime(800);
+      else window.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, key: 's' }));
       await flushPromises();
     });
     expect(persistMock.persistPendingImageAssets).toHaveBeenCalledWith(expect.anything(), path, '未保存草稿');
@@ -554,6 +555,41 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
     expect(fileServiceMock.saveFile).toHaveBeenCalledTimes(1);
     expect(tauriCoreMock.invoke).not.toHaveBeenCalledWith('write_opened_document', expect.anything());
     expect(sessionState.tabs[0].file.content).toBe('未保存草稿');
+  });
+
+  it('手动重载返回前又收到外部修改，不得采用旧版本或解除保护', async () => {
+    const path = '/synthetic/newer-version.md';
+    activateTab(path, true, '本地草稿');
+    await act(async () => { root.render(<AppLayout />); });
+    const notify = () => getWatchChangedHandler()({ payload: { path, kind: 'modify' } });
+    act(notify);
+    let finishRead!: (file: OpenedFile) => void;
+    fileServiceMock.openPath.mockImplementationOnce(() => new Promise<OpenedFile>((resolve) => { finishRead = resolve; }));
+    const reload = () => Array.from(host.querySelectorAll<HTMLButtonElement>('button.status-notice-action'))
+      .find((button) => button.textContent?.includes('放弃本地并重载'))!;
+    await act(async () => { reload().click(); await flushPromises(); });
+    await act(async () => {
+      notify();
+      finishRead({ ...sessionState.tabs[0].file, content: '较早版本', lastSavedContent: '较早版本', dirty: false });
+    });
+    expect(sessionState.tabs[0]).toMatchObject({ file: { content: '本地草稿', dirty: true }, autoSaveGuard: 'conflict' });
+    await act(async () => { reload().click(); await flushPromises(); });
+    expect(sessionState.tabs[0].file.content).toBe('新磁盘内容');
+    expect(sessionState.tabs[0].autoSaveGuard).toBeUndefined();
+  });
+
+  it.each(['conflict', 'dismissed'] as const)('撤销到保存基线后再次通知不能替代用户裁决 %s', async (autoSaveGuard) => {
+    const path = '/synthetic/guarded.md';
+    activateTab(path, false, '保留原文');
+    sessionState.tabs = [{ ...sessionState.tabs[0], autoSaveGuard }];
+    await act(async () => { root.render(<AppLayout />); });
+    await act(async () => {
+      getWatchChangedHandler()({ payload: { path, kind: 'modify' } });
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(sessionState.tabs[0]).toMatchObject({ file: { content: '保留原文' }, autoSaveGuard });
+    expect(fileServiceMock.openPath).not.toHaveBeenCalled();
+    expect(fileServiceMock.saveFile).not.toHaveBeenCalled();
   });
 
   it('#227: 关闭自动刷新后仍可从标签菜单重新载入', async () => {

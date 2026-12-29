@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { createEmptyFile, type TocItem, type OpenedFile } from '../types/document';
-import type { Tab } from '../types/session';
+import { hasExternalConflict, type Tab } from '../types/session';
 import type { EditorHistoryApi } from '../types/editor';
 import {
   bindRenderedTocHeadings,
@@ -69,10 +69,6 @@ import { detectCurrentWindowLabel, requestMergeBack } from '../services/tabWindo
 function needsFileRead(tab: Tab | undefined): boolean {
   return !!tab && !tab.draftPersisted && !!tab.file.path && !tab.file.content
     && !(tab.file.fileType === 'docx' && tab.file.docxHtml !== undefined);
-}
-
-function blocksAutoSave(tab: Tab | undefined): boolean {
-  return tab?.autoSaveGuard === 'conflict' || tab?.autoSaveGuard === 'dismissed';
 }
 
 const MAIN_PANE_MIN_WIDTH = 480;
@@ -322,6 +318,9 @@ export function AppLayout() {
       window.removeEventListener('beforeunload', flush, true);
     };
   }, []);
+  // 连续两次外部通知可能不改变 file 对象和冲突状态。按路径记录每次通知，
+  // 使先前发起的手动保存、重读只能处理当时看到的版本。
+  const externalVersions = useRef(new Map<string, symbol>());
   // 冲突和文件一起归属标签。同步提交保证当前事件内的移交、卸载或异步保存
   // 都能从同一份会话快照看到保护，不能只等下一次渲染才阻止写入。
   const guardTabs = useCallback((tabs: Tab[], cleanStatus: 'verify' | 'conflict' = 'conflict') => {
@@ -707,7 +706,7 @@ export function AppLayout() {
       return;
     }
     if (!before.path || before.path !== written.path || current.path !== before.path || tab.pathInvalid
-      || current.lastSavedContent !== expected.lastSavedContent || blocksAutoSave(tab)) return;
+      || current.lastSavedContent !== expected.lastSavedContent || hasExternalConflict(tab)) return;
     const rebased = {
       ...current, lastSavedContent: written.content, dirty: current.content !== written.content,
     };
@@ -715,10 +714,21 @@ export function AppLayout() {
     replaceFileIfUnchanged(id, current, rebased);
   }, [replaceFileIfUnchanged, latestSaveRevision]);
 
+  // 写入已送至原生层时无法撤回。自己的写入也可能产生通知，只有确认当前
+  // 磁盘仍为这次提交的正文，且核对期间没有再变，才接受这份回执。
+  const matchesLatestDisk = useCallback(async (written: OpenedFile) => {
+    const latest = externalVersions.current.get(written.path);
+    const { openPath } = await import('../services/fileService');
+    const disk = await openPath(written.path, settings.defaultEncoding).catch(() => null);
+    return externalVersions.current.get(written.path) === latest && disk?.content === written.content;
+  }, [settings.defaultEncoding]);
+
   // 保存、另存为和关闭确认共用同一流程。选好目标路径后再准备图片，只提交一次正文。
   const saveTab = useCallback(async (target: Tab, saveAs = false): Promise<boolean> => {
     const { file: snapshot, id } = target;
     if (snapshot.fileType === 'docx' || needsFileRead(target)) return false;
+    const version = externalVersions.current.get(snapshot.path);
+    const changed = (path: string) => path === snapshot.path && externalVersions.current.get(path) !== version;
     try {
       const { saveFile, saveFileAs } = await import('../services/fileService');
       const write = saveAs || target.pathInvalid ? saveFileAs : saveFile;
@@ -730,11 +740,12 @@ export function AppLayout() {
         return current === snapshot || current === latestSaveRevision(snapshot);
       };
       const updated = await write(snapshot, async (path, source) => {
-        if (!isCurrent()) return null;
+        if (!isCurrent() || changed(path)) return null;
         const content = await prepareContent(source, path);
-        return isCurrent() ? content : null;
+        return isCurrent() && !changed(path) ? content : null;
       });
       if (updated === snapshot || !updated.path) return false;
+      if (changed(updated.path) && !await matchesLatestDisk(updated)) return false;
       // 等待对话框或写盘期间若又发生编辑，不用旧结果清除新草稿、解除冲突或关闭标签。
       if (!isCurrent()) {
         flushSync(() => applyWriteResult(id, snapshot, updated));
@@ -747,7 +758,7 @@ export function AppLayout() {
       await notifyIoError('save', error);
       return false;
     }
-  }, [prepareContent, applyWriteResult, latestSaveRevision, notifyIoError]);
+  }, [prepareContent, applyWriteResult, latestSaveRevision, matchesLatestDisk, notifyIoError]);
 
   const saveCurrent = useCallback((saveAs: boolean) => {
     flushInputRef.current?.();
@@ -1247,20 +1258,21 @@ export function AppLayout() {
       }
       const targets = matchingTabs(path).filter((tab) => ids.includes(tab.id));
       guardTabs(targets.filter((tab) => tab.file.dirty));
-      const clean = targets.filter((tab) => !tab.file.dirty);
+      const clean = targets.filter((tab) => !tab.file.dirty && !hasExternalConflict(tab));
       if (!clean.length) return;
+      const version = externalVersions.current.get(path);
       reading.add(path);
       try {
         const { openPath } = await import('../services/fileService');
         if (disposed) return;
         const opened = await openPath(path, settings.defaultEncoding);
         // 又有修改时跳过中间版本，交给最新一次防抖或补读。
-        if (disposed || timers.has(path) || queued.has(path)) return;
+        if (disposed || externalVersions.current.get(path) !== version) return;
         const latest = matchingTabs(path);
         const conflicts: Tab[] = [];
         for (const before of clean) {
           const tab = latest.find((item) => item.id === before.id);
-          if (!tab) continue;
+          if (!tab || hasExternalConflict(tab)) continue;
           if (tab.file.dirty) {
             conflicts.push(tab);
           } else if (tab.file === before.file) {
@@ -1284,13 +1296,15 @@ export function AppLayout() {
       // create/remove 交给用户决定。evicted 为云文件卸载，不触发下载。
       if (kind !== 'modify' || !path) return;
       const targets = matchingTabs(path);
+      if (!targets.length) return;
+      externalVersions.current.set(path, Symbol());
       // 慢读或读盘失败时，原本干净的标签也可能在结果返回前变为未保存。
       // 先登记核对要求，成功重读会解除它。已知冲突不能因此降级。
       guardTabs(targets, 'verify');
       window.clearTimeout(timers.get(path));
       timers.delete(path);
       queued.delete(path);
-      const ids = targets.filter((tab) => !tab.file.dirty).map((tab) => tab.id);
+      const ids = targets.filter((tab) => !tab.file.dirty && !hasExternalConflict(tab)).map((tab) => tab.id);
       if (!ids.length) return;
       timers.set(path, window.setTimeout(() => {
         timers.delete(path);
@@ -1317,6 +1331,7 @@ export function AppLayout() {
     );
     for (const path of Array.from(watchedPathsRef.current)) {
       if (!paths.has(path)) {
+        externalVersions.current.delete(path);
         void unwatchFile(path);
         watchedPathsRef.current.delete(path);
       }
@@ -1345,11 +1360,13 @@ export function AppLayout() {
     const targetTabId = activeTabId;
     const cur = session.tabs.find((t) => t.id === targetTabId);
     if (!cur || !cur.file.path) return;
+    const version = externalVersions.current.get(cur.file.path);
     try {
       const { openPath } = await import('../services/fileService');
       const opened = await openPath(cur.file.path, settings.defaultEncoding);
       // MAJOR-2：await 期间用户切走了 tab → 丢弃，避免写错 tab。
-      if (activeTabIdRef.current !== targetTabId) return;
+      if (activeTabIdRef.current !== targetTabId || externalVersions.current.get(cur.file.path) !== version) return;
+      flushInputRef.current?.();
       replaceFileIfUnchanged(targetTabId, cur.file, opened);
     } catch (error) {
       console.warn('[Folia] 外部修改重载失败:', error);
@@ -1364,9 +1381,11 @@ export function AppLayout() {
     const tab = session.tabs.find((item) => item.id === tabId);
     // 手动入口只对干净且路径有效的文件显示，避免静默丢弃未保存修改。
     if (!tab?.file.path || tab.file.dirty || tab.pathInvalid) return;
+    const version = externalVersions.current.get(tab.file.path);
     try {
       const { openPath } = await import('../services/fileService');
       const opened = await openPath(tab.file.path, settings.defaultEncoding);
+      if (externalVersions.current.get(tab.file.path) !== version) return;
       if (isSuspiciousEmptyReload(opened, tab.file)) {
         guardTabs([tab]);
         return;
@@ -1410,12 +1429,13 @@ export function AppLayout() {
     if (reloading || activePathInvalid) return;
     if (!settings.autoSave || !file.path || !file.dirty || file.fileType === 'docx') return;
     const currentTab = () => sessionTabsRef.current.find((tab) => tab.id === activeTabId);
-    const hasExternalConflict = () => blocksAutoSave(currentTab());
-    if (hasExternalConflict()) return;
+    const blocked = () => hasExternalConflict(currentTab());
+    if (blocked()) return;
     let cancelled = false;
     const timeout = window.setTimeout(() => {
-      if (hasExternalConflict()) return;
-      const isCurrent = () => !cancelled && !hasExternalConflict() && currentTab()?.file === file;
+      if (blocked()) return;
+      const version = externalVersions.current.get(file.path);
+      const isCurrent = () => !cancelled && !blocked() && currentTab()?.file === file;
       void import('../services/fileService')
         .then(({ openPath, saveFile }) => saveFile(file, async (path, source) => {
           if (!isCurrent()) return null;
@@ -1432,9 +1452,12 @@ export function AppLayout() {
           const content = await prepareContent(source, path);
           return isCurrent() ? content : null;
         }))
-        .then((updated) => {
+        .then(async (updated) => {
           // 切到另一标签只取消尚未开始的写入。已完成的 IO 仍交给原标签的快照比较。
-          if (updated === file || hasExternalConflict()) return;
+          if (updated === file) return;
+          if (externalVersions.current.get(file.path) !== version) {
+            if (currentTab()?.file !== file || !await matchesLatestDisk(updated)) return;
+          } else if (blocked()) return;
           if (activeTabIdRef.current === activeTabId) flushInputRef.current?.();
           applyWriteResult(activeTabId, file, updated);
         })
@@ -1445,7 +1468,7 @@ export function AppLayout() {
       window.clearTimeout(timeout);
     };
   }, [file, activeTabId, activeTab?.autoSaveGuard, settings.autoSave, settings.defaultEncoding,
-    applyWriteResult, reloading, activePathInvalid, prepareContent, guardTabs]);
+    applyWriteResult, reloading, activePathInvalid, prepareContent, guardTabs, matchesLatestDisk]);
 
   useEffect(() => {
     if (!isTauriRuntime) return;

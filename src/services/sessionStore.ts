@@ -1,5 +1,5 @@
 import type { SessionState, PersistedSession, Tab } from '../types/session';
-import { DRAFT_PERSIST_MAX_BYTES } from '../types/session';
+import { DRAFT_PERSIST_MAX_BYTES, hasExternalConflict } from '../types/session';
 
 export const SESSION_STORAGE_KEY = 'folia.session.v1';
 const WINDOW_PREFIX = SESSION_STORAGE_KEY + '.window.';
@@ -107,7 +107,7 @@ function omitDocxHtml(file: Tab['file']): Tab['file'] {
 
 // 只有干净且路径有效的标签可以从磁盘重建。无路径的旧草稿未必标过 dirty。
 function canReload(tab: Tab): boolean {
-  return Boolean(tab.file.path) && !tab.pathInvalid && !tab.file.dirty && !tab.autoSaveGuard;
+  return Boolean(tab.file.path) && !tab.pathInvalid && !tab.file.dirty && !hasExternalConflict(tab);
 }
 
 function degradeTab(tab: Tab): Tab {

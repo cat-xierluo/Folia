@@ -160,11 +160,38 @@ describe('bootstrapSessionForWindow', () => {
     expect(sessionReducer(next, notice)).toBe(next);
   });
 
+  it.each(['conflict', 'dismissed'] as const)('同 ID 回收时把 %s 带给旧标签，关闭重开偏好也保留干净冲突', (autoSaveGuard) => {
+    const original = makeTabFromFile(file('冲突.md', '相同内容', true));
+    const cached = { ...original, autoSaveGuard };
+    const recovered = sessionReducer(stateWith([original]), {
+      type: 'windowClosed', remainingTabIds: [original.id], tabsById: { [original.id]: cached },
+    });
+    expect(recovered.tabs).toEqual([{ ...original, autoSaveGuard: 'conflict' }]);
+    expect(original.autoSaveGuard).toBeUndefined();
+    const clean = { ...cached, file: { ...cached.file, dirty: false } };
+    expect(bootstrapSessionForWindow(stateWith([clean]), 'main', [], false).tabs)
+      .toEqual([{ ...clean, autoSaveGuard: 'conflict' }]);
+  });
+
+  it('干净文本标签在移交间隙也可能错过修改，首次写盘需要核对', () => {
+    const tab = makeTabFromFile(file('干净.md', '移交前'));
+    const empty = stateWith([]);
+    const results = [
+      bootstrapSessionForWindow(stateWith([tab])),
+      bootstrapSessionForWindow(stateWith([tab]), 'tab-window-detached', [tab.id]),
+      sessionReducer(empty, { type: 'receiveTab', tab }),
+      sessionReducer(empty, { type: 'restoreTransfer', tab, index: 0, active: true }),
+      sessionReducer(empty, { type: 'windowClosed', remainingTabIds: [tab.id], tabsById: { [tab.id]: tab } }),
+    ];
+    for (const result of results) expect(result.tabs).toEqual([{ ...tab, autoSaveGuard: 'verify' }]);
+    expect(tab.autoSaveGuard).toBeUndefined();
+  });
+
   it('#202：关闭启动恢复不影响运行中的独立窗口显式接收已保存标签', () => {
     const main = makeTabFromFile(file('main.md', 'main'));
     const detached = makeTabFromFile(file('detached.md', 'detached'));
     const result = bootstrapSessionForWindow(stateWith([main, detached]), 'tab-window-202', [detached.id], false);
-    expect(result.tabs).toEqual([detached]);
+    expect(result.tabs).toEqual([{ ...detached, autoSaveGuard: 'verify' }]);
     expect(result.activeTabId).toBe(detached.id);
     expect(bootstrapSessionForWindow(stateWith([main, detached]), 'tab-window-202', [], false).tabs[0].isPlaceholder).toBe(true);
   });
@@ -176,7 +203,7 @@ describe('bootstrapSessionForWindow', () => {
 
     const result = bootstrapSessionForWindow(loaded, 'tab-window-abc', [t2.id]);
 
-    expect(result.tabs).toEqual([t2]);
+    expect(result.tabs).toEqual([{ ...t2, autoSaveGuard: 'verify' }]);
     expect(result.activeTabId).toBe(t2.id);
   });
 
@@ -187,7 +214,7 @@ describe('bootstrapSessionForWindow', () => {
 
     const result = bootstrapSessionForWindow(loaded, 'main', [t1.id]);
 
-    expect(result.tabs).toEqual([t1, t2]);
+    expect(result.tabs).toEqual([t1, t2].map((tab) => ({ ...tab, autoSaveGuard: 'verify' })));
     expect(result.activeTabId).toBe(t2.id);
   });
 
@@ -346,6 +373,24 @@ describe('sessionReducer.closeTab', () => {
 });
 
 describe('sessionReducer 批量关闭（closeOthers/closeToRight/closeAll）', () => {
+  it.each(['conflict', 'dismissed'] as const)('超过标签上限或批量关闭时保留干净的 %s 标签', (autoSaveGuard) => {
+    const protectedTab = { ...makeTabFromFile(file('需要裁决.md', '保留')), autoSaveGuard };
+    const other = makeTabFromFile(file('另一个.md'));
+    const rest = Array.from({ length: MAX_TABS - 2 }, (_, i) => makeTabFromFile(file(`其他${i}.md`)));
+    const full = stateWith([protectedTab, other, ...rest]);
+    const both = stateWith([other, protectedTab]);
+    for (const next of [
+      sessionReducer(full, { type: 'openInNewTab', file: file('新打开.md') }),
+      sessionReducer(full, { type: 'newBlankTab' }),
+      sessionReducer(both, { type: 'closeOthers', id: other.id }),
+      sessionReducer(both, { type: 'closeToRight', id: other.id }),
+      sessionReducer(both, { type: 'closeAll' }),
+    ]) {
+      expect(next.tabs).toContain(protectedTab);
+      expect(next.tabs.length).toBeLessThanOrEqual(MAX_TABS);
+    }
+  });
+
   it('closeOthers 保留目标与 dirty，关其他非 dirty', () => {
     const t1 = makeTabFromFile(file('a.md'));
     const t2 = makeTabFromFile(file('b.md', 'B', true));

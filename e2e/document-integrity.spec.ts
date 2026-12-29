@@ -15,10 +15,13 @@ async function openDocument(page: Page, content: string, options: {
   cancelSave?: boolean;
   failFirstWrite?: 'image' | 'text';
   editor?: 'source' | 'wysiwyg';
+  pauseFirstRead?: boolean;
+  pauseFirstReceipt?: boolean;
   pauseFirstWrite?: boolean;
   pauseSecondWrite?: boolean;
   sibling?: boolean;
   siblingPath?: string;
+  cleanSibling?: boolean;
   backup?: { text: string; editor: 'source' | 'wysiwyg'; dirty: boolean };
   childLabel?: string;
   rejectTearOff?: boolean;
@@ -43,7 +46,10 @@ async function openDocument(page: Page, content: string, options: {
           rightPanelMode: options.wordPreview ? 'word' : 'none',
         }, ...(options.sibling ? [{
           id: 'sibling', isPlaceholder: false, draftPersisted: true,
-          file: { path: options.siblingPath ?? '', name: '副本.md', content: '副本原文', dirty: true, lastSavedContent: '', fileType: 'markdown' },
+          file: {
+            path: options.siblingPath ?? '', name: '副本.md', content: '副本原文', fileType: 'markdown',
+            dirty: !options.cleanSibling, lastSavedContent: options.cleanSibling ? '副本原文' : '',
+          },
           editorMode: 'source', rightPanelMode: 'none',
         }] : [])],
       }));
@@ -122,8 +128,12 @@ async function openDocument(page: Page, content: string, options: {
           if (cmd === 'read_opened_document') {
             sessionStorage.setItem('reads', String(++reads));
             if (options.missing) throw new Error('missing');
-            return options.docx ? new Uint8Array(options.docx).buffer
+            const bytes = options.docx ? new Uint8Array(options.docx).buffer
               : new TextEncoder().encode(sessionStorage.getItem('external') ?? '').buffer;
+            if (options.pauseFirstRead && reads === 1) {
+              await new Promise<void>((resolve) => window.addEventListener('release-read', () => resolve(), { once: true }));
+            }
+            return bytes;
           }
           if (cmd === 'plugin:dialog|save') {
             sessionStorage.setItem('savePrompt', '1');
@@ -152,6 +162,11 @@ async function openDocument(page: Page, content: string, options: {
             }
             if (image) return options.assignedImage ?? 'exhibit.png';
             sessionStorage.setItem('disk', String(args.content));
+            if (options.pauseFirstReceipt && writes.length === 1) {
+              // 内容已落盘，只延迟回执，以便外部程序在此期间继续写入。
+              sessionStorage.setItem('external', String(args.content));
+              await new Promise<void>((resolve) => window.addEventListener('release-receipt', () => resolve(), { once: true }));
+            }
           }
         },
       },
@@ -281,13 +296,13 @@ test('源码模式切换标签后，撤销不能把另一篇文档的内容带�
   await expect(page.locator('.cm-content')).toHaveText('第一篇的私有正文甲改动');
 });
 
-async function externalEdit(page: Page, path: string) {
-  await page.evaluate((path) => {
-    sessionStorage.setItem('external', '磁盘新内容');
+async function externalEdit(page: Page, path: string, content = '磁盘新内容') {
+  await page.evaluate(({ path, content }) => {
+    sessionStorage.setItem('external', content);
     window.dispatchEvent(new CustomEvent('synthetic-event', {
       detail: { event: 'watch:changed', payload: { path, kind: 'modify' } },
     }));
-  }, path);
+  }, { path, content });
 }
 
 async function expectAutoSaveBlocked(page: Page) {
@@ -335,8 +350,7 @@ for (const mode of ['新窗口', '会话恢复', '子窗口回收']) {
       await expect(page.getByRole('button', { name: '放弃本地并重载' })).toHaveCount(0);
       await dragOut(page);
       await expect(page.locator('.tabbar-tab')).toHaveCount(1);
-      const childLabel = await page.evaluate(() => sessionStorage.getItem('detached')!);
-      expect(childLabel).toMatch(/^tab-window-/);
+      const childLabel = await detachedLabel(page);
       target = await context.newPage();
       await openDocument(target, '', { childLabel, diskContent: '磁盘新内容' });
       if (mode === '子窗口回收') {
@@ -365,6 +379,141 @@ for (const mode of ['新窗口', '会话恢复', '子窗口回收']) {
     await target.keyboard.press('End');
     await target.keyboard.insertText('再编辑');
     await expect.poll(() => target.evaluate(() => sessionStorage.getItem('disk'))).toBe('副本原文再编辑');
+  });
+}
+
+test('冲突后撤销到保存基线，再次修改通知不能自动放弃当前内容', async ({ page }) => {
+  await openDocument(page, '基线', { autoSave: true, diskContent: '基线' });
+  const editor = page.locator('.cm-content');
+  const path = '/synthetic/样本.md';
+  await expect(editor).toHaveText('基线');
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('补充');
+  await externalEdit(page, path, '外部第一次');
+  await expect(page.getByRole('button', { name: '放弃本地并重载' })).toBeVisible();
+  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await expect(editor).toHaveText('基线');
+  await expect(page.locator('[data-dirty]')).toHaveCount(0);
+  await externalEdit(page, path, '外部第二次');
+  // 等待超过自动重读防抖时间，再做下一次编辑。
+  await page.waitForTimeout(300);
+  await expect(editor).toHaveText('基线');
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBeNull();
+  await editor.click();
+  await page.keyboard.insertText('继续编辑');
+  await expectAutoSaveBlocked(page);
+});
+
+test('关闭启动恢复也要从异常退出的窗口收回未裁决的干净冲突', async ({ page }) => {
+  await openDocument(page, '不需要重开');
+  await expect(page.locator('.cm-content')).toHaveText('不需要重开');
+  await page.evaluate(() => {
+    localStorage.setItem('folia-settings', JSON.stringify({ reopenLastFile: false, autoSave: true, autoUpdateCheck: false }));
+    localStorage.setItem('folia.session.v1.window.tab-window-orphan', JSON.stringify({
+      version: 1, recentFiles: [], activeTabId: 'orphan',
+      tabs: [{
+        id: 'orphan', draftPersisted: true, isPlaceholder: false, autoSaveGuard: 'dismissed',
+        file: {
+          path: '/synthetic/失联.md', name: '失联.md', content: '保留的版本',
+          dirty: false, lastSavedContent: '保留的版本', fileType: 'markdown',
+        },
+        editorMode: 'source', rightPanelMode: 'none',
+      }],
+    }));
+  });
+  await page.reload();
+  await expect(page.locator('.cm-content')).toHaveText('保留的版本');
+  await expect(page.getByRole('button', { name: '放弃本地并重载' })).toBeVisible();
+  await page.locator('.cm-content').click();
+  await page.keyboard.insertText('再编辑');
+  await expectAutoSaveBlocked(page);
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBeNull();
+});
+
+test('干净标签移交间隙漏掉通知，接管后的首次编辑不能覆盖磁盘', async ({ page, context }) => {
+  await openDocument(page, '主窗口', {
+    sibling: true, siblingPath: '/synthetic/副本.md', cleanSibling: true, autoSave: true,
+  });
+  await expect(page.locator('.cm-content')).toHaveText('主窗口');
+  await dragOut(page);
+  await expect(page.locator('.tabbar-tab')).toHaveCount(1);
+  const childLabel = await detachedLabel(page);
+  const child = await context.newPage();
+  await openDocument(child, '', { childLabel, diskContent: '在交接时被改过' });
+  const editor = child.locator('.cm-content');
+  await expect(editor).toHaveText('副本原文');
+  await editor.click();
+  await child.keyboard.press('End');
+  await child.keyboard.insertText('修改');
+  await expectAutoSaveBlocked(child);
+  await expect(editor).toHaveText('副本原文修改');
+  expect(await child.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
+});
+
+test('手动重载时有更新的通知，保留原稿和提示，重试才能采用最新内容', async ({ page }) => {
+  await openDocument(page, '本地', { dirty: true, pauseFirstRead: true });
+  await expect(page.locator('.cm-content')).toHaveText('本地');
+  const path = '/synthetic/样本.md';
+  await externalEdit(page, path, '旧磁盘版本');
+  const reload = page.getByRole('button', { name: '放弃本地并重载' });
+  await reload.click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
+  await externalEdit(page, path, '新磁盘版本');
+  await page.evaluate(() => window.dispatchEvent(new Event('release-read')));
+  await expectAutoSaveBlocked(page);
+  await expect(page.locator('.cm-content')).toHaveText('本地');
+  await reload.click();
+  await expect(page.locator('.cm-content')).toHaveText('新磁盘版本');
+  await expect(reload).toHaveCount(0);
+});
+
+for (const sameContent of [false, true]) {
+  test(`自动保存收到${sameContent ? '自身写入通知后可以连续保存' : '更新的外部修改后保留冲突'}`, async ({ page }) => {
+    await openDocument(page, '原文', { diskContent: '原文', autoSave: true, pauseFirstReceipt: true });
+    const editor = page.locator('.cm-content');
+    await editor.click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('甲');
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe('原文甲');
+    await externalEdit(page, '/synthetic/样本.md', sameContent ? '原文甲' : '外部修改');
+    await page.evaluate(() => window.dispatchEvent(new Event('release-receipt')));
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('reads'))).toBe('2');
+    await expect(page.locator('[data-dirty]')).toHaveCount(sameContent ? 0 : 1);
+    await expect(page.getByRole('button', { name: '放弃本地并重载' })).toHaveCount(sameContent ? 0 : 1);
+    await editor.click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('乙');
+    if (sameContent) {
+      await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe('原文甲乙');
+    } else {
+      await page.waitForTimeout(1100);
+      expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('writes')!).length)).toBe(1);
+      await expect(editor).toHaveText('原文甲乙');
+    }
+  });
+
+  test(`已写入、回执未到时收到${sameContent ? '自身通知可正常完成保存' : '外部修改，旧回执和排队保存均不能解除冲突'}`, async ({ page }) => {
+    await openDocument(page, '手动保存稿', { dirty: true, pauseFirstReceipt: true });
+    const path = '/synthetic/样本.md';
+    const reload = page.getByRole('button', { name: '放弃本地并重载' });
+    const save = page.getByRole('button', { name: '保存当前文件' });
+    await expect(page.locator('.cm-content')).toHaveText('手动保存稿');
+    await externalEdit(page, path, '原先的冲突');
+    await expect(reload).toBeVisible();
+    await save.click();
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe('手动保存稿');
+    if (!sameContent) await save.click();
+    await externalEdit(page, path, sameContent ? '手动保存稿' : '外部新版本');
+    await page.evaluate(() => window.dispatchEvent(new Event('release-receipt')));
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
+    await expect(reload).toHaveCount(sameContent ? 0 : 1);
+    await expect(page.locator('[data-dirty]')).toHaveCount(sameContent ? 0 : 1);
+    expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('writes')!).length)).toBe(1);
+    if (!sameContent) {
+      await reload.click();
+      await expect(page.locator('.cm-content')).toHaveText('外部新版本');
+    }
   });
 }
 
@@ -564,6 +713,12 @@ test('前一次写入尚未完成时再次编辑保存，完成顺序不会倒�
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe('第一稿已修订');
 });
 
+// 源标签先从界面撤下，随后异步创建窗口。用创建命令的实参确认交接已开始。
+async function detachedLabel(page: Page) {
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('detached'))).toMatch(/^tab-window-/);
+  return page.evaluate(() => sessionStorage.getItem('detached')!);
+}
+
 async function dragOut(page: Page, name = '副本.md') {
   await page.locator('.tabbar-tab').filter({ hasText: name }).evaluate((tab) => {
     const dataTransfer = new DataTransfer();
@@ -577,8 +732,7 @@ test('拖出和关闭独立窗口不会覆盖主窗口草稿，回收时保留�
   await expect(page.locator('.cm-content')).toContainText('主窗口草稿');
   await dragOut(page);
   await expect(page.locator('.tabbar-tab')).toHaveCount(1);
-  const label = await page.evaluate(() => sessionStorage.getItem('detached')!);
-  expect(label).toMatch(/^tab-window-/);
+  const label = await detachedLabel(page);
   // 主窗口先写入自身快照，独立窗口稍后才启动。
   await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
   const child = await context.newPage();
@@ -609,8 +763,7 @@ async function startMergeBack(page: Page, child: Page, siblingPath?: string) {
   await openDocument(page, '主窗口草稿', { sibling: true, dirty: true, siblingPath });
   await expect(page.locator('.cm-content')).toContainText('主窗口草稿');
   await dragOut(page);
-  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('detached'))).toMatch(/^tab-window-/);
-  const label = await page.evaluate(() => sessionStorage.getItem('detached')!);
+  const label = await detachedLabel(page);
   await openDocument(child, '', { childLabel: label });
   await expect(child.locator('.cm-content')).toContainText('副本原文');
   await child.locator('.cm-content').click();
@@ -952,8 +1105,7 @@ test('创建独立窗口失败时原窗口两个草稿都能重新打开', async
 test('独立窗口未通知关闭时下次启动回收副本，后续重启不重复恢复', async ({ page, context }) => {
   await openDocument(page, '主窗口草稿', { sibling: true, dirty: true });
   await dragOut(page);
-  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('detached'))).toMatch(/^tab-window-/);
-  const label = await page.evaluate(() => sessionStorage.getItem('detached')!);
+  const label = await detachedLabel(page);
   const child = await context.newPage();
   await openDocument(child, '', { childLabel: label });
   await expect(child.locator('.cm-content')).toContainText('副本原文');

@@ -423,6 +423,16 @@ describe('sessionStore.saveSession', () => {
     expect(restored.autoSaveGuard).toBe('dismissed');
   });
 
+  it('仅需首次写入前核对的干净大文件仍可从磁盘重建', () => {
+    const tab = makeTab('clean', '大'.repeat(270 * 1024));
+    tab.autoSaveGuard = 'verify';
+    expect(saveSession({ ...emptySession(), tabs: [tab], activeTabId: tab.id })).toBe(true);
+    const restored = loadSession().tabs[0];
+    expect(restored.draftPersisted).toBe(false);
+    expect(restored.file.content).toBe('');
+    expect(restored.file.path).toBe(tab.file.path);
+  });
+
   it('老版本剥离了 DOCX 预览但未标记降级，恢复时仍须重读', () => {
     const tab = makeDocxTab('doc', '');
     delete tab.file.docxHtml;
