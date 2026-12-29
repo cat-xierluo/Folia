@@ -194,7 +194,7 @@
 
 决策要点：
 1. **不扩 scope,改通路**——asset scope 白名单机制上无法表达「任意用户路径」,逐项枚举不现实且扩大攻击面;`read_media_as_data_url` 命令端四层约束（绝对路径 + 媒体专用黑名单〔完整对齐前端 SENSITIVE_PATH 列表,含 /private/etc、.ssh 段级,表层+canonicalize 双查〕、扩展名白名单 png/jpg/svg/avif 等 9 类、20MB 上限、失败统一 Err→前端保留原 src 走占位）,与 ISS-201「持久 IO 收敛自定义命令」同向。
-2. **前端配套**:模块级 path→dataURL 缓存(500 上限)+ 30s TTL 失败负缓存(防重复空 invoke,过期自动重试)+ in-flight 并发去重;错误诊断 banner 与 load 事件对称收敛(ISS-208,元素级 WeakMap 主查找——error↔load 间 src 会从原始路径变为 data URL,src 关联必然 miss)。
+2. **前端配套**:模块级 path→dataURL 缓存(500 上限)+ 30s TTL 失败负缓存(防重复空 invoke,过期自动重试)+ in-flight 并发去重;错误诊断 banner 与 load 事件对称收敛(ISS-208,元素级 WeakMap 主查找——error↔load 间 src 会从原始路径变为 data URL,src 关联必然 miss)。2026-12-29 审计续：成功缓存按路径+data URL 的 UTF-16 双字节估算设 128 MiB 上限，并保留 500 条限制；按最近访问逐出。原生读盘最多四路，待处理资源仍逐个完成。回写前核最新容器/属性任务及原值，已过时结果不得写入 DOM；data URL 的逗号不得在 srcset 中误判为候选边界。范围与实际回归见 TASKS 的本地媒体审计项。
 3. **代价与边界**:data URL 进 DOM(大图内存 4/3 膨胀,20MB 上限封顶);svg 在 `<img>` 中浏览器禁脚本,安全;负缓存使「文件稍后创建」场景有最长 30s 感知延迟,接受。
 
 **验证**:ISS-205/206/207/208 累计单测 756→771,真机(tauri dev WKWebView)逐议题判定(落款右对齐/横条消失/三路径大图渲染/banner 全链路收敛),CI 双绿。已知残留:ISS-209(降级恢复与 autosave 竞态,Issue #149)。

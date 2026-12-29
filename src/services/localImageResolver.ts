@@ -15,14 +15,84 @@ import { resolveLocalResourcePath } from './htmlPresentationService';
  * 失败语义：命令 Err（超限 / 扩展名不支持 / 文件不存在）→ 返回 null →
  * 保留原 src，编辑器按既有占位逻辑显示。
  *
- * 缓存：data URL 由路径唯一决定且不可变，模块级 Map 缓存 path → dataURL，
- * 使编辑器高频输入路径（每次 sanitize 触发 resolveLocalImages）对同一
- * 资源只发生一次 IPC + 读盘。上限 500 条，超出整表清空（简单防泄漏，
- * media 资源数量级远小于该值）。命令失败另有 30s TTL 负缓存，窗口内
- * 短路避免重复空 invoke，过期后自然重试。
+ * 缓存：模块级 path → data URL 缓存减少编辑器高频 sanitize 时的重复读盘，
+ * 按条目数和字符串体积双重限制，保留最近访问项。避免一次打开大量大图后
+ * 长期保留数 GB 的字符串。命令失败仍使用 30s TTL 负缓存。
  */
-const dataUrlCache = new Map<string, string>();
 const DATA_URL_CACHE_LIMIT = 500;
+const DATA_URL_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+
+// JS 字符串可能使用双字节编码，按每个 UTF-16 code unit 两字节保守记账。
+// 条目数同时限制 Map 元数据；这是缓存体积预算，不是整个 WebView 的内存上限。
+export class MediaDataUrlCache {
+  private readonly entries = new Map<string, string>();
+  private readonly maxBytes: number;
+  private readonly maxEntries: number;
+  private usedBytes = 0;
+
+  constructor(maxBytes: number, maxEntries: number) {
+    this.maxBytes = maxBytes;
+    this.maxEntries = maxEntries;
+  }
+
+  private cost(path: string, dataUrl: string): number {
+    return 2 * (path.length + dataUrl.length);
+  }
+
+  get(path: string): string | undefined {
+    const dataUrl = this.entries.get(path);
+    if (dataUrl !== undefined) {
+      this.entries.delete(path);
+      this.entries.set(path, dataUrl);
+    }
+    return dataUrl;
+  }
+
+  set(path: string, dataUrl: string): void {
+    this.remove(path);
+    const bytes = this.cost(path, dataUrl);
+    if (bytes > this.maxBytes || this.maxEntries <= 0) return;
+    while (this.entries.size >= this.maxEntries || this.usedBytes + bytes > this.maxBytes) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) return;
+      this.remove(oldest);
+    }
+    this.entries.set(path, dataUrl);
+    this.usedBytes += bytes;
+  }
+
+  private remove(path: string): void {
+    const dataUrl = this.entries.get(path);
+    if (dataUrl === undefined) return;
+    this.entries.delete(path);
+    this.usedBytes -= this.cost(path, dataUrl);
+  }
+}
+
+const dataUrlCache = new MediaDataUrlCache(DATA_URL_CACHE_MAX_BYTES, DATA_URL_CACHE_LIMIT);
+const MAX_ACTIVE_MEDIA_READS = 4;
+let activeMediaReads = 0;
+const mediaReadWaiters = new Set<() => void>();
+
+/** 大量不同资源同时出现时，最多发起四个原生读盘；同路径仍由 in-flight 表合并。 */
+async function invokeMediaRead(path: string): Promise<string> {
+  if (activeMediaReads < MAX_ACTIVE_MEDIA_READS) {
+    activeMediaReads++;
+  } else {
+    await new Promise<void>((resume) => mediaReadWaiters.add(resume));
+  }
+  try {
+    return await invoke<string>('read_media_as_data_url', { path });
+  } finally {
+    const next = mediaReadWaiters.values().next().value;
+    if (next) {
+      mediaReadWaiters.delete(next);
+      next(); // 将已使用的 slot 交给下一请求，不先释放计数。
+    } else {
+      activeMediaReads--;
+    }
+  }
+}
 // 并发去重：同一容器内多张相同 src 的 img 会在缓存写入前并发到达，
 // in-flight 表把同路径请求合并为一次 IPC。
 const inflightMedia = new Map<string, Promise<string | null>>();
@@ -50,8 +120,7 @@ async function readMediaAsDataUrl(absolutePath: string): Promise<string | null> 
   }
   const request = (async () => {
     try {
-      const dataUrl = await invoke<string>('read_media_as_data_url', { path: absolutePath });
-      if (dataUrlCache.size >= DATA_URL_CACHE_LIMIT) dataUrlCache.clear();
+      const dataUrl = await invokeMediaRead(absolutePath);
       dataUrlCache.set(absolutePath, dataUrl);
       negativeCache.delete(absolutePath);
       return dataUrl;
@@ -117,11 +186,43 @@ function getVditorIrImageMarkerSource(image: Element): string | null {
 }
 
 const SRCSET_DESCRIPTOR_PATTERN = /^\d+(\.\d+)?[wx]$/;
+const SRCSET_WHITESPACE = /[\t\n\f\r ]/;
+
+/** Data URL 的逗号属于 URL token；只有 descriptor 后或 URL 末尾的逗号才分隔候选。 */
+function splitSrcsetCandidates(raw: string): string[] {
+  const candidates: string[] = [];
+  let start = 0;
+  while (start < raw.length) {
+    while (start < raw.length && (raw[start] === ',' || SRCSET_WHITESPACE.test(raw[start]))) start++;
+    if (start >= raw.length) break;
+    let search = start;
+    if (raw.slice(start, start + 5).toLowerCase() === 'data:') {
+      while (search < raw.length && !SRCSET_WHITESPACE.test(raw[search])) search++;
+      let urlEnd = search;
+      while (urlEnd > start && raw[urlEnd - 1] === ',') urlEnd--;
+      if (urlEnd < search) {
+        candidates.push(raw.slice(start, urlEnd));
+        start = search;
+        continue;
+      }
+    }
+    const comma = raw.indexOf(',', search);
+    if (comma < 0) {
+      candidates.push(raw.slice(start));
+      break;
+    }
+    candidates.push(raw.slice(start, comma));
+    start = comma + 1;
+  }
+  return candidates;
+}
+
 
 /** Resolve every candidate URL inside a `srcset` attribute (`./a.webp 1x, ./b.webp 2x`). */
 async function resolveSrcset(raw: string, filePath: string): Promise<string> {
+  let changed = false;
   const candidates = await Promise.all(
-    raw.split(',').map(async (candidate) => {
+    splitSrcsetCandidates(raw).map(async (candidate) => {
       const trimmed = candidate.trim();
       if (!trimmed) return '';
       // A srcset entry is `url [descriptor]` where descriptor is `1x` / `100w`.
@@ -136,10 +237,11 @@ async function resolveSrcset(raw: string, filePath: string): Promise<string> {
       }
       const resolved = await resolveSingleUrl(urlPart, filePath);
       if (resolved === null) return trimmed; // external / traversal-protected — keep original
+      changed = true;
       return descriptor ? `${resolved} ${descriptor}` : resolved;
     }),
   );
-  return candidates.filter(Boolean).join(', ');
+  return changed ? candidates.filter(Boolean).join(', ') : raw;
 }
 
 /** Resolve relative `url(...)` references inside CSS (inline `style` or `<style>` text). */
@@ -174,12 +276,29 @@ async function resolveCssUrls(text: string, filePath: string): Promise<string> {
  * `htmlPresentationService`) are refused and the original attribute is
  * preserved.
  */
+// 同一 DOM 容器可能被不同标签/重渲染复用；异步 IO 结果只能提交给最新一轮。
+const latestMediaPass = new WeakMap<HTMLElement, symbol>();
+const latestMediaTarget = new WeakMap<Element, Map<string, symbol>>();
+
 export async function resolveLocalImages(
   container: HTMLElement,
   filePath: string | undefined,
 ): Promise<void> {
+  const pass = Symbol();
+  latestMediaPass.set(container, pass);
   if (!filePath) return;
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+
+  function claim(element: Element, property: string): () => boolean {
+    let targets = latestMediaTarget.get(element);
+    if (!targets) {
+      targets = new Map();
+      latestMediaTarget.set(element, targets);
+    }
+    targets.set(property, pass);
+    return () => latestMediaPass.get(container) === pass &&
+      latestMediaTarget.get(element)?.get(property) === pass && container.contains(element);
+  }
 
   // Single-attribute media sources. Query all img nodes because Vditor's
   // post-render sanitizer may have removed an already-resolved src; in that
@@ -192,12 +311,16 @@ export async function resolveLocalImages(
   const singleAttrTasks: Array<Promise<void>> = [];
   for (const { selector, attr } of singleAttrSelectors) {
     container.querySelectorAll(selector).forEach((el) => {
-      const raw = el.getAttribute(attr)
-        ?? (selector === 'img' ? getVditorIrImageMarkerSource(el) : null);
+      const stillCurrent = claim(el, attr);
+      const original = el.getAttribute(attr);
+      const raw = original ?? (selector === 'img' ? getVditorIrImageMarkerSource(el) : null);
       if (!raw) return;
       singleAttrTasks.push(
         resolveSingleUrl(raw, filePath).then((resolved) => {
-          if (resolved !== null) el.setAttribute(attr, resolved);
+          if (resolved !== null && stillCurrent() && el.getAttribute(attr) === original &&
+              (original !== null || getVditorIrImageMarkerSource(el) === raw)) {
+            el.setAttribute(attr, resolved);
+          }
         }),
       );
     });
@@ -205,33 +328,42 @@ export async function resolveLocalImages(
 
   const srcsetTasks: Array<Promise<void>> = [];
   container.querySelectorAll('img[srcset], source[srcset]').forEach((el) => {
+    const stillCurrent = claim(el, 'srcset');
     const raw = el.getAttribute('srcset');
     if (!raw) return;
     srcsetTasks.push(
       resolveSrcset(raw, filePath).then((resolved) => {
-        if (resolved !== raw) el.setAttribute('srcset', resolved);
+        if (resolved !== raw && stillCurrent() && el.getAttribute('srcset') === raw) {
+          el.setAttribute('srcset', resolved);
+        }
       }),
     );
   });
 
   const styleTasks: Array<Promise<void>> = [];
   container.querySelectorAll<HTMLElement>('[style]').forEach((el) => {
+    const stillCurrent = claim(el, 'style');
     const style = el.getAttribute('style');
     if (!style || !style.includes('url(')) return;
     styleTasks.push(
       resolveCssUrls(style, filePath).then((resolved) => {
-        if (resolved !== style) el.setAttribute('style', resolved);
+        if (resolved !== style && stillCurrent() && el.getAttribute('style') === style) {
+          el.setAttribute('style', resolved);
+        }
       }),
     );
   });
 
   const styleBlockTasks: Array<Promise<void>> = [];
   container.querySelectorAll('style').forEach((styleEl) => {
+    const stillCurrent = claim(styleEl, 'styleText');
     const text = styleEl.textContent;
     if (!text || !text.includes('url(')) return;
     styleBlockTasks.push(
       resolveCssUrls(text, filePath).then((resolved) => {
-        if (resolved !== text) styleEl.textContent = resolved;
+        if (resolved !== text && stillCurrent() && styleEl.textContent === text) {
+          styleEl.textContent = resolved;
+        }
       }),
     );
   });
