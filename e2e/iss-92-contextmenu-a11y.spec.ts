@@ -16,6 +16,31 @@ async function coldStartOnRecentPage(page: import('@playwright/test').Page): Pro
 }
 
 test.describe('ISS-92: 右键菜单 a11y 自动聚焦首项', () => {
+  test('空白编辑器延迟完成初始化时，已打开的标签菜单仍能用键盘操作', async ({ page }) => {
+    await coldStartOnRecentPage(page);
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    let intercepted = false;
+    await page.route(/\/(?:\.vite\/deps\/vditor\.js|vditor-vendor-[^/]+\.js)(?:\?.*)?$/, async (route) => {
+      intercepted = true;
+      await delayed;
+      await route.continue();
+    });
+    await page.locator('.recent-page-secondary').click();
+    const items = page.locator('.tab-context-menu [role="menuitem"]');
+    try {
+      await expect.poll(() => intercepted).toBe(true);
+      await page.locator('.tabbar-tab').first().click({ button: 'right' });
+      await expect(items.first()).toBeFocused();
+    } finally {
+      release();
+    }
+    await expect(page.locator('.wysiwyg-editor-pane .vditor-ir .vditor-reset')).toBeVisible();
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(items.nth(1)).toBeFocused();
+  });
+
   test('右键文件标签 → 菜单首项 menuitem 聚焦，且 ↓ 能循环导航到第二项', async ({ page }) => {
     test.setTimeout(60000); // vite dev 首次冷启动 reload 偶发偏慢，放宽单测超时
     await coldStartOnRecentPage(page);

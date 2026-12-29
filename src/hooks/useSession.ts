@@ -6,7 +6,7 @@ import type { OpenedFile } from '../types/document';
 import { createEmptyFile } from '../types/document';
 import type { Tab, EditorMode, RightPanelMode } from '../types/session';
 import { sessionReducer, bootstrapSessionForWindow, sessionForWindowClose, newTabId } from './sessionReducer';
-import { awaitTransferReceipt, clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot } from '../services/sessionStore';
+import { acceptTabTransfer, awaitTransferReceipt, clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot } from '../services/sessionStore';
 import {
   closeTabWindow,
   onTabMergeBack,
@@ -214,20 +214,28 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
       if (payload.targetLabel !== windowLabel || closing.current) return;
       // 优先用 payload 携带的 tab 数据；缺失时尝试本地缓存；都没有则放弃。
       const incoming = payload.tab ?? liveTabsById()[payload.tabId];
-      if (!incoming || incoming.id !== payload.tabId || transferring.current.has(incoming.id)) return;
-      // 去重：若本地已有同 id tab，忽略（避免重复）。
-      if (stateRef.current.tabs.some((t) => t.id === incoming.id)) return;
+      if (!incoming || incoming.id !== payload.tabId) return;
       const ticket = payload.transfer;
-      if (ticket && (!ticket.id || !Number.isFinite(ticket.expiresAt) || Date.now() >= ticket.expiresAt)) return;
-      flushEditor?.();
-      const action = { type: 'receiveTab' as const, tab: incoming };
-      const next = sessionReducer(stateRef.current, action);
-      // 先完整保存接收后的会话，再切到新标签。配额不足时由源窗口超时还原。
-      if (ticket && !persist(next, ticket.id)) {
-        setPersistFailedAt(Date.now());
-        return;
+      const accept = () => {
+        if (closing.current || transferring.current.has(incoming.id)
+          || stateRef.current.tabs.some((tab) => tab.id === incoming.id)) return false;
+        flushEditor?.();
+        const action = { type: 'receiveTab' as const, tab: incoming };
+        // 先完整保存目标会话，再开放编辑。配额不足时让源窗口恢复原稿。
+        if (ticket && !persist(sessionReducer(stateRef.current, action), ticket.id)) {
+          setPersistFailedAt(Date.now());
+          return false;
+        }
+        flushSync(() => dispatch(action));
+        return true;
+      };
+      if (!ticket) {
+        accept(); // 兼容旧版事件。
+      } else if (typeof ticket.id === 'string' && ticket.id && Number.isFinite(ticket.expiresAt)) {
+        void acceptTabTransfer(ticket, accept).catch((error) => {
+          console.warn('useSession: transfer not acknowledged', error);
+        });
       }
-      flushSync(() => dispatch(action));
     }));
 
     // 主窗口：被独立窗口关闭时回收残余 tab。

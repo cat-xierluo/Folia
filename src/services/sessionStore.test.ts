@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  acceptTabTransfer,
   awaitTransferReceipt,
   loadSession,
   savedWindowLabels,
@@ -99,6 +100,13 @@ describe('sessionStore.loadSession', () => {
 });
 
 describe('窗口移交回执', () => {
+  beforeEach(() => {
+    vi.stubGlobal('navigator', { locks: {
+      request: async (_name: string, work: () => unknown) => work(),
+    } });
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
   it('目标会话超出上限时不留下回执或部分接收的草稿', () => {
     const first = makeTab('first', '保留原备份', true);
     const incoming = makeTab('incoming', 'x'.repeat(SESSION_PERSIST_MAX_BYTES + 1), true);
@@ -124,14 +132,42 @@ describe('窗口移交回执', () => {
     window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: JSON.stringify({ transferReceipt: 'old' }) }));
     await Promise.resolve();
     expect(done).not.toHaveBeenCalled();
-    expect(saveSession(next, 'main', { transferReceipt: ticket.id })).toBe(true);
-    const saved = storedSnapshot('main');
-    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STORAGE_KEY, newValue: saved }));
+    await acceptTabTransfer(ticket, () => saveSession(next, 'main', { transferReceipt: ticket.id }));
+    window.dispatchEvent(new StorageEvent('storage', { key: 'folia.transfer.' + ticket.id, newValue: 'ok' }));
     await pending;
     expect(done).toHaveBeenCalledOnce();
     expect(loadSession()).toEqual(next);
     expect(saveSession(loadSession())).toBe(true);
     expect(JSON.parse(storedSnapshot('main')!)).not.toHaveProperty('transferReceipt');
+  });
+
+  it('只有接收快照落盘、窗口来不及回信时，源窗口也能识别正确的回执', async () => {
+    const ticket = { id: 'interrupted', expiresAt: Date.now() + 1000 };
+    const tab = makeTab('new', '完整副本', true);
+    const next = { ...emptySession(), tabs: [tab], activeTabId: tab.id };
+    await awaitTransferReceipt('main', ticket, async () => {
+      expect(saveSession(next, 'main', { transferReceipt: ticket.id })).toBe(true);
+      throw new Error('模拟快照提交后窗口关闭');
+    });
+    expect(loadSession()).toEqual(next);
+    expect(localStorage.getItem('folia.transfer.' + ticket.id)).toBeNull();
+  });
+
+  it('源窗口已在锁内撤销凭据后，即使旧事件的截止时间尚未到也不接管', async () => {
+    const ticket = { id: 'cancelled', expiresAt: Date.now() + 10000 };
+    await expect(awaitTransferReceipt('main', ticket, async () => { throw new Error('send failed'); }))
+      .rejects.toThrow('未确认');
+    const accept = vi.fn(() => true);
+    await acceptTabTransfer(ticket, accept);
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it('不支持跨窗口锁时不发送移交请求', async () => {
+    vi.stubGlobal('navigator', {});
+    const send = vi.fn();
+    await expect(awaitTransferReceipt('main', { id: 'unavailable', expiresAt: Date.now() + 1000 }, send))
+      .rejects.toThrow('不支持');
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('发送本身失败或等到截止仍无回执时拒绝移交', async () => {

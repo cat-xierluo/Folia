@@ -1279,6 +1279,8 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
           // 在 cancelled 检查之后进入），editor 已就绪，focus 是安全同步调用。
           if (!focusedOnceRef.current && latestSource.current.trim() === '') {
             focusedOnceRef.current = true;
+            // 动态加载期间用户可能已经打开菜单或对话框，不覆盖后来取得的键盘焦点。
+            if (document.activeElement?.closest('[role="menu"], [role="dialog"], [aria-modal="true"]')) return;
             try {
               editor.focus();
             } catch (error) {

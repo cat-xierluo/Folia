@@ -11,6 +11,7 @@
 
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import type { Tab } from '../types/session';
+import type { TabTransfer } from './sessionStore';
 
 export const TAB_WINDOW_EVENTS = {
   tearOff: 'tab:tear-off',
@@ -35,7 +36,7 @@ export interface TabMergeBackPayload {
   /** 源窗口当前持有的 tab 数据；目标窗口无需再次拉取。 */
   tab?: Tab;
   /** 收到事件本身不代表移交完成。目标窗口须在有效期内写入带此编号的快照。 */
-  transfer?: { id: string; expiresAt: number };
+  transfer?: TabTransfer;
 }
 
 export interface SessionFullSyncPayload {

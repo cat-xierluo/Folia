@@ -656,22 +656,37 @@ export function AppLayout() {
     return content;
   }, [imageAssetStore, t]);
 
+  // 只关联“正文未动，仅保存基准变化”的两个对象。排队中的下一次保存可以继续，
+  // 真实输入、外部重读或另存换路径都会产生无关联的新对象，仍受原来的快照隔离。
+  const saveRevisions = useRef(new WeakMap<OpenedFile, OpenedFile>());
+  const latestSaveRevision = useCallback((file: OpenedFile) => {
+    let next = saveRevisions.current.get(file);
+    while (next) {
+      file = next;
+      next = saveRevisions.current.get(file);
+    }
+    return file;
+  }, []);
+
   // 已写入原文件后，即使用户继续输入或撤销，也要让未保存标记反映磁盘上的新基准。
   // 另存到其他路径、换文件、外部冲突或已有更新的基准时，不把回执套在当前文档上。
   const applyWriteResult = useCallback((id: string, before: OpenedFile, written: OpenedFile) => {
     const tab = sessionTabsRef.current.find((item) => item.id === id);
     if (!tab || written === before) return;
     const current = tab.file;
-    if (current === before) {
-      replaceFileIfUnchanged(id, before, written);
+    const expected = latestSaveRevision(before);
+    if (current === before || current === expected) {
+      replaceFileIfUnchanged(id, current, written);
       return;
     }
     if (!before.path || before.path !== written.path || current.path !== before.path || tab.pathInvalid
-      || current.lastSavedContent !== before.lastSavedContent || externalSaveConflictsRef.current.has(id)) return;
-    replaceFileIfUnchanged(id, current, {
+      || current.lastSavedContent !== expected.lastSavedContent || externalSaveConflictsRef.current.has(id)) return;
+    const rebased = {
       ...current, lastSavedContent: written.content, dirty: current.content !== written.content,
-    });
-  }, [replaceFileIfUnchanged]);
+    };
+    saveRevisions.current.set(current, rebased);
+    replaceFileIfUnchanged(id, current, rebased);
+  }, [replaceFileIfUnchanged, latestSaveRevision]);
 
   // 保存、另存为和关闭确认共用同一流程。选好目标路径后再准备图片，只提交一次正文。
   const saveTab = useCallback(async (target: Tab, saveAs = false): Promise<boolean> => {
@@ -684,7 +699,8 @@ export function AppLayout() {
         // 原生写入返回时可能有尚未经过 Vditor 防抖的输入。切换路径会重建编辑器，
         // 必须先上报这些输入，否则旧结果会把编辑器和修改标记一起重置。
         if (activeTabIdRef.current === id) flushInputRef.current?.();
-        return sessionTabsRef.current.find((tab) => tab.id === id)?.file === snapshot;
+        const current = sessionTabsRef.current.find((tab) => tab.id === id)?.file;
+        return current === snapshot || current === latestSaveRevision(snapshot);
       };
       const updated = await write(snapshot, async (path) => {
         if (!isCurrent()) return null;
@@ -712,7 +728,7 @@ export function AppLayout() {
       await notifyIoError('save', error);
       return false;
     }
-  }, [prepareContent, applyWriteResult, notifyIoError]);
+  }, [prepareContent, applyWriteResult, latestSaveRevision, notifyIoError]);
 
   const saveCurrent = useCallback((saveAs: boolean) => {
     flushInputRef.current?.();

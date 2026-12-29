@@ -187,37 +187,57 @@ export function saveSession(session: SessionState, label = 'main', options: {
   }
 }
 
-// 回执和目标会话在同一笔 setItem 中提交。只接受本次移交的编号，不依赖目标窗口
-// 仍然存活或能发回另一条 IPC。先安装监听，再发送，超时时再读一次已保存快照。
-export function awaitTransferReceipt(
+export interface TabTransfer {
+  id: string;
+  expiresAt: number;
+}
+
+const transferKey = (ticket: TabTransfer) => `folia.transfer.${ticket.id}`;
+
+// 目标提交和源窗口超时回收必须互斥。先获得锁的一方完成裁决，后到的请求
+// 即使已经进入事件队列也不能再接管。锁内只做同步操作，不等待另一个窗口。
+export async function acceptTabTransfer(ticket: TabTransfer, accept: () => boolean): Promise<void> {
+  const key = transferKey(ticket);
+  await navigator.locks.request(key, () => {
+    if (localStorage.getItem(key) !== 'pending' || Date.now() >= ticket.expiresAt) return;
+    // 接收快照本身也包含回执。即使窗口在两笔存储操作之间退出，源窗口还能核实结果。
+    localStorage.setItem(key, accept() ? 'ok' : 'no');
+  });
+}
+
+export async function awaitTransferReceipt(
   targetLabel: string,
-  transfer: { id: string; expiresAt: number },
+  ticket: TabTransfer,
   send: () => Promise<void>,
 ): Promise<void> {
-  const key = sessionKey(targetLabel);
-  return new Promise((resolve, reject) => {
-    const matches = (raw: string | null) => {
-      if (!raw) return false;
-      try {
-        return JSON.parse(raw)?.transferReceipt === transfer.id;
-      } catch { return false; }
-    };
-    const finish = (accepted: boolean) => {
+  if (!navigator.locks) throw new Error('当前窗口不支持安全移交标签');
+  const key = transferKey(ticket);
+  localStorage.setItem(key, 'pending');
+  const confirmed = await new Promise<boolean>((resolve, reject) => {
+    let settling = false;
+    const finish = () => {
+      if (settling) return;
+      settling = true;
       window.removeEventListener('storage', onChange);
       window.clearTimeout(timeout);
-      if (accepted) resolve();
-      else reject(new Error('目标窗口未确认保存标签'));
+      void navigator.locks.request(key, () => {
+        const status = localStorage.getItem(key);
+        // 超时取得锁时，目标若还没提交，先撤销凭据，再允许源标签重新编辑。
+        localStorage.removeItem(key);
+        if (status === 'ok') return true;
+        try {
+          return JSON.parse(storedSnapshot(targetLabel) ?? 'null')?.transferReceipt === ticket.id;
+        } catch { return false; }
+      }).then(resolve, reject);
     };
     const onChange = (event: StorageEvent) => {
-      if (event.key === key && matches(event.newValue)) finish(true);
+      if (event.key === key && (event.newValue === 'ok' || event.newValue === 'no')) finish();
     };
-    const check = () => finish(matches(storedSnapshot(targetLabel)));
-    const timeout = window.setTimeout(check, Math.max(0, transfer.expiresAt - Date.now()));
+    const timeout = window.setTimeout(finish, Math.max(0, ticket.expiresAt - Date.now()));
     window.addEventListener('storage', onChange);
-    void send().then(() => {
-      if (matches(storedSnapshot(targetLabel))) finish(true);
-    }, check);
+    void send().catch(finish);
   });
+  if (!confirmed) throw new Error('目标窗口未确认保存标签');
 }
 
 export function clearSession(label = 'main', expected?: string): void {

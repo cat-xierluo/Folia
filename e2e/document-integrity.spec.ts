@@ -13,6 +13,7 @@ async function openDocument(page: Page, content: string, options: {
   failFirstWrite?: 'image' | 'text';
   editor?: 'source' | 'wysiwyg';
   pauseFirstWrite?: boolean;
+  pauseSecondWrite?: boolean;
   sibling?: boolean;
   childLabel?: string;
   rejectTearOff?: boolean;
@@ -107,6 +108,9 @@ async function openDocument(page: Page, content: string, options: {
             const image = cmd === 'write_managed_asset';
             if (!image && options.pauseFirstWrite && writes.length === 1) {
               await new Promise<void>((resolve) => window.addEventListener('release-write', () => resolve(), { once: true }));
+            }
+            if (!image && options.pauseSecondWrite && writes.length === 2) {
+              await new Promise<void>((resolve) => window.addEventListener('release-second', () => resolve(), { once: true }));
             }
             if (options.failFirstWrite === (image ? 'image' : 'text') && !sessionStorage.getItem('failed')) {
               sessionStorage.setItem('failed', '1');
@@ -280,6 +284,30 @@ test('保存原文件时撤销到旧正文，写入完成后仍需保存这次�
   await expect(page.locator('[data-dirty]')).toHaveCount(1);
   await page.getByRole('button', { name: '保存当前文件' }).click();
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe('原稿');
+  await expect(page.locator('[data-dirty]')).toHaveCount(0);
+});
+
+test('两次写盘与撤销重做交错时，未保存标记按最后实际落盘的正文计算', async ({ page }) => {
+  await openDocument(page, '甲', { pauseFirstWrite: true, pauseSecondWrite: true });
+  const editor = page.locator('.cm-content');
+  const save = page.getByRole('button', { name: '保存当前文件' });
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('乙');
+  await save.click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('writes'))).toContain('甲乙');
+  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await expect(editor).toHaveText('甲');
+  await save.click();
+  await page.evaluate(() => window.dispatchEvent(new Event('release-write')));
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('writes')!).length)).toBe(2);
+  await page.getByRole('button', { name: '重做', exact: true }).click();
+  await expect(editor).toHaveText('甲乙');
+  await page.evaluate(() => window.dispatchEvent(new Event('release-second')));
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe('甲');
+  await expect(page.locator('[data-dirty]')).toHaveCount(1);
+  await save.click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('disk'))).toBe('甲乙');
   await expect(page.locator('[data-dirty]')).toHaveCount(0);
 });
 
@@ -490,6 +518,38 @@ test('窗口交接未被接收时恢复源标签并拒绝迟到的旧请求', as
   await expect(page.locator('.tabbar-tab')).toHaveCount(1);
   await child.reload();
   await expect(child.locator('.cm-content')).toHaveText('副本原文待移交');
+});
+
+test('窗口交接已在接收端取得锁时，源端超时不能同时恢复可写副本', async ({ page, context }) => {
+  const child = await context.newPage();
+  // 接收方的时钟停在有效期内，真实 Web Lock 持有到源窗口超时，模拟接收提交中途暂停。
+  await page.clock.setFixedTime(new Date());
+  await page.addInitScript(() => {
+    const request = navigator.locks.request.bind(navigator.locks);
+    Object.defineProperty(navigator.locks, 'request', {
+      value: (name: string, work: LockGrantedCallback) => request(name, async (lock) => {
+        if (name.startsWith('folia.transfer.')) {
+          sessionStorage.setItem('holding', name);
+          await new Promise<void>((resolve) => window.addEventListener('commit-transfer', () => resolve(), { once: true }));
+        }
+        return work(lock);
+      }),
+    });
+  });
+  await startMergeBack(page, child);
+  await deliverMerge(page, child);
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('holding'))).toMatch(/^folia\.transfer\./);
+  await expect.poll(() => page.evaluate(async () => {
+    const { pending } = await navigator.locks.query();
+    return pending?.some((lock) => lock.name === sessionStorage.getItem('holding'));
+  }), { timeout: 9000 }).toBe(true);
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  expect(await child.evaluate(() => sessionStorage.getItem('childClosed'))).toBeNull();
+  await page.evaluate(() => window.dispatchEvent(new Event('commit-transfer')));
+  await expect.poll(() => child.evaluate(() => sessionStorage.getItem('childClosed'))).toBe('1');
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+  await expect(page.locator('.tabbar-tab')).toHaveCount(2);
 });
 
 test('窗口交接时目标存储写入失败，双方原有草稿均可恢复', async ({ page, context }) => {
