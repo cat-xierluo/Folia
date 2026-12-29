@@ -19,7 +19,7 @@ export function bootstrapSession(loaded: SessionState): SessionState {
     return { ...loaded, activeTabId: activeId };
   }
   const placeholder = makeTabFromFile(createEmptyFile(), true);
-  return { tabs: [placeholder], activeTabId: placeholder.id, recentFiles: loaded.recentFiles };
+  return { ...loaded, tabs: [placeholder], activeTabId: placeholder.id };
 }
 
 // 用户明确放弃的无路径草稿不再恢复。有原件时只留路径，避免恢复被放弃的正文。
@@ -66,11 +66,11 @@ export function bootstrapSessionForWindow(
   const wanted = new Set(initialTabIds);
   const tabs = loaded.tabs.filter((tab) => wanted.has(tab.id));
   if (tabs.length === 0) {
-    return bootstrapSession({ tabs: [], activeTabId: '', recentFiles: loaded.recentFiles });
+    return bootstrapSession({ ...loaded, tabs: [], activeTabId: '' });
   }
 
   const activeTabId = tabs.some((tab) => tab.id === loaded.activeTabId) ? loaded.activeTabId : tabs[0].id;
-  return { tabs, activeTabId, recentFiles: loaded.recentFiles };
+  return { ...loaded, tabs, activeTabId };
 }
 
 export type SessionAction =
@@ -97,6 +97,8 @@ export type SessionAction =
   // DEC-110：`tearOffTab` action 已删除（仅是占位 no-op，未被任何 UI 调用）。
   | { type: 'removeTabById'; id: string }
   | { type: 'restoreTransfer'; tab: Tab; index: number; active: boolean; placeholderId?: string }
+  | { type: 'holdTransferBackups'; backups: Tab[] }
+  | { type: 'openTransferCopy'; backup: Tab; file: OpenedFile }
   | { type: 'receiveTab'; tab: Tab }
   | { type: 'windowClosed'; remainingTabIds: string[]; tabsById: Record<string, Tab> };
 
@@ -227,6 +229,26 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       const activeTabId = action.active || !tabs.some((t) => t.id === state.activeTabId)
         ? action.tab.id : state.activeTabId;
       return { ...state, tabs, activeTabId };
+    }
+    case 'holdTransferBackups': {
+      const backups = state.transferBackups ?? [];
+      const incoming = action.backups.filter((tab) => !backups.some((item) =>
+        item.id === tab.id && item.file.path === tab.file.path && item.file.content === tab.file.content));
+      return incoming.length ? { ...state, transferBackups: [...backups, ...incoming] } : state;
+    }
+    case 'openTransferCopy': {
+      const { backup, file } = action;
+      if (!state.transferBackups?.includes(backup)) return state;
+      // 只有用户主动打开备份时才恢复编辑。分配新标签，禁止保存回另一窗口的原路径。
+      const copy = makeTabFromFile(file.fileType === 'docx' ? file : {
+        ...file, path: '', lastSavedContent: '', dirty: true, name: file.name.replace(/(\.[^.]*)?$/, ' (2)$1'),
+      });
+      const tab = { ...copy, editorMode: backup.editorMode, rightPanelMode: backup.rightPanelMode };
+      const tabs = state.tabs.filter((t) => t.id !== state.activeTabId || !t.isPlaceholder || t.file.dirty);
+      return {
+        ...state, tabs: [...tabs, tab], activeTabId: tab.id,
+        transferBackups: state.transferBackups.filter((t) => t !== backup),
+      };
     }
     case 'receiveTab': {
       // 收到其他窗口移交的 tab。已存在（id 碰撞）时直接 ignore，避免重复。

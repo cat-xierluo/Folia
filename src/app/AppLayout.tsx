@@ -2,6 +2,8 @@ import { diagnosticLog } from '../services/diagnosticLog';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { flushSync } from 'react-dom';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { createEmptyFile, type TocItem, type OpenedFile } from '../types/document';
 import type { Tab } from '../types/session';
@@ -648,6 +650,22 @@ export function AppLayout() {
     setHtmlPresentationVisible(false);
   }, [settings.defaultEncoding, cancelPendingTocRefresh, openInNewTab, notifyIoError]);
 
+  const handleOpenTransferCopy = async () => {
+    const backup = session.transferBackup;
+    if (!backup) return;
+    let content = backup.file;
+    if (needsFileRead(backup)) {
+      try {
+        const { openPath } = await import('../services/fileService');
+        content = await openPath(backup.file.path, settings.defaultEncoding);
+      } catch (error) {
+        await notifyIoError('open', error);
+        return;
+      }
+    }
+    session.openTransferCopy(backup, content);
+  };
+
   const prepareContent = useCallback(async (snapshot: OpenedFile, path: string) => {
     const { replacements, failures } = await persistPendingImageAssets(imageAssetStore, path, snapshot.content);
     if (failures.length > 0) throw new Error(t('imageSaveFailed', { count: failures.length }));
@@ -1064,14 +1082,9 @@ export function AppLayout() {
       });
     };
 
-    void Promise.all([
-      import('@tauri-apps/api/core'),
-      import('@tauri-apps/api/event'),
-    ]).then(async ([{ invoke }, { listen }]) => {
-      const listener = await listen<string[]>('opened-paths', (event) => {
-        openFirstSystemPath(event.payload);
-      });
-
+    void listen<string[]>('opened-paths', (event) => {
+      openFirstSystemPath(event.payload);
+    }).then(async (listener) => {
       if (cancelled) {
         listener();
         return;
@@ -1106,44 +1119,39 @@ export function AppLayout() {
     let unlisten: (() => void) | undefined;
     // ISS-200:防重入标志提升为 closingRef(跨 effect 重绑存活),见上方声明。
 
-    void Promise.all([
-      import('@tauri-apps/api/core'),
-      import('@tauri-apps/api/event'),
-    ]).then(async ([{ invoke }, { listen }]) => {
-      const listener = await listen<{ label: string }>('request:confirm-close', async (event) => {
-        // 只处理本窗口的关闭请求（多窗口场景下事件会广播，各窗口各管各的）。
-        if (event.payload.label !== windowLabel) return;
-        if (closingRef.current) return;
-        closingRef.current = true;
-        try {
-          flushInputRef.current?.();
-          const dirtyTabs = sessionTabsRef.current.filter((t) => t.file.dirty);
-          const discarded = new Map<string, OpenedFile>();
-          for (const tab of dirtyTabs) {
-            const result = await confirmCloseDirty(tab.file.name);
-            if (result === 'cancel') {
-              closingRef.current = false;
-              return; // 用户取消，保持窗口打开。
-            }
-            if (result === 'save' && !(await saveDirtyTabById(tab.id))) {
-              closingRef.current = false;
-              return;
-            }
-            if (result === 'discard') discarded.set(tab.id, tab.file);
+    void listen<{ label: string }>('request:confirm-close', async (event) => {
+      // 只处理本窗口的关闭请求（多窗口场景下事件会广播，各窗口各管各的）。
+      if (event.payload.label !== windowLabel) return;
+      if (closingRef.current) return;
+      closingRef.current = true;
+      try {
+        flushInputRef.current?.();
+        const dirtyTabs = sessionTabsRef.current.filter((t) => t.file.dirty);
+        const discarded = new Map<string, OpenedFile>();
+        for (const tab of dirtyTabs) {
+          const result = await confirmCloseDirty(tab.file.name);
+          if (result === 'cancel') {
+            closingRef.current = false;
+            return; // 用户取消，保持窗口打开。
           }
-          flushInputRef.current?.();
-          if (!prepareWindowClose(discarded)) {
+          if (result === 'save' && !(await saveDirtyTabById(tab.id))) {
             closingRef.current = false;
             return;
           }
-          await invoke('confirm_close');
-        } catch (error) {
-          cancelWindowClose();
-          console.warn('confirm-close flow failed:', error);
-          closingRef.current = false;
+          if (result === 'discard') discarded.set(tab.id, tab.file);
         }
-      });
-
+        flushInputRef.current?.();
+        if (!prepareWindowClose(discarded)) {
+          closingRef.current = false;
+          return;
+        }
+        await invoke('confirm_close');
+      } catch (error) {
+        cancelWindowClose();
+        console.warn('confirm-close flow failed:', error);
+        closingRef.current = false;
+      }
+    }).then((listener) => {
       if (cancelled) {
         listener();
         return;
@@ -1879,6 +1887,8 @@ export function AppLayout() {
         draftPersisted={session.activeTab?.draftPersisted}
         pathInvalid={session.activeTab?.pathInvalid}
         sessionPersistFailedAt={session.persistFailedAt}
+        transferBackupName={session.transferBackup?.file.name}
+        onOpenTransferCopy={session.transferBackup ? handleOpenTransferCopy : undefined}
         reloading={reloading}
         externalChangeBlocked={externalChangeBlocked}
         onExternalChangeReload={handleExternalChangeReload}

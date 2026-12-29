@@ -32,6 +32,8 @@ export interface SessionState {
   tabs: Tab[];
   activeTabId: string;
   recentFiles: RecentFileEntry[];
+  /** 移交归属未知的源端备份，不自动成为可编辑标签。 */
+  transferBackups?: Tab[];
 }
 
 /** localStorage 持久化结构（带版本号，用于 schema 校验与未来迁移）。 */

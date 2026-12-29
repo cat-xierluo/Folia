@@ -15,6 +15,7 @@ async function openDocument(page: Page, content: string, options: {
   pauseFirstWrite?: boolean;
   pauseSecondWrite?: boolean;
   sibling?: boolean;
+  siblingPath?: string;
   childLabel?: string;
   rejectTearOff?: boolean;
   assignedImage?: string;
@@ -35,7 +36,7 @@ async function openDocument(page: Page, content: string, options: {
           rightPanelMode: options.wordPreview ? 'word' : 'none',
         }, ...(options.sibling ? [{
           id: 'sibling', isPlaceholder: false, draftPersisted: true,
-          file: { path: '', name: '副本.md', content: '副本原文', dirty: true, lastSavedContent: '', fileType: 'markdown' },
+          file: { path: options.siblingPath ?? '', name: '副本.md', content: '副本原文', dirty: true, lastSavedContent: '', fileType: 'markdown' },
           editorMode: 'source', rightPanelMode: 'none',
         }] : [])],
       }));
@@ -466,8 +467,8 @@ test('拖出和关闭独立窗口不会覆盖主窗口草稿，回收时保留�
   await expect(page.locator('.cm-content')).toContainText('副本原文新改动');
 });
 
-async function startMergeBack(page: Page, child: Page) {
-  await openDocument(page, '主窗口草稿', { sibling: true, dirty: true });
+async function startMergeBack(page: Page, child: Page, siblingPath?: string) {
+  await openDocument(page, '主窗口草稿', { sibling: true, dirty: true, siblingPath });
   await expect(page.locator('.cm-content')).toContainText('主窗口草稿');
   await dragOut(page);
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem('detached'))).toMatch(/^tab-window-/);
@@ -543,6 +544,64 @@ test('窗口交接回信丢失且标记清理失败时，普通备份和重载�
   await expect.poll(() => child.evaluate(() => sessionStorage.getItem('childClosed')), { timeout: 3000 }).toBe('1');
   await expect(child.locator('.cm-content')).toHaveCount(0);
   await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+});
+
+test('窗口交接读取回执临时失败时，保留备份等待再次确认', async ({ page, context }) => {
+  const child = await context.newPage();
+  await child.addInitScript(() => window.addEventListener('storage', (event) => event.stopImmediatePropagation(), true));
+  const label = await startMergeBack(page, child);
+  await child.evaluate(() => {
+    const get = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key) {
+      if (this === localStorage && key === 'folia.session.v1' && !sessionStorage.getItem('canRead')) {
+        sessionStorage.setItem('readFailed', '1');
+        throw new DOMException('read blocked', 'SecurityError');
+      }
+      return get.call(this, key);
+    };
+  });
+  await deliverMerge(page, child);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+  await expect.poll(() => child.evaluate(() => sessionStorage.getItem('readFailed')), { timeout: 9000 }).toBe('1');
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  expect(await page.evaluate((label) => localStorage.getItem('folia.session.v1.window.' + label), label)).toContain('待移交');
+  await child.evaluate(() => sessionStorage.setItem('canRead', '1'));
+  await expect.poll(() => child.evaluate(() => sessionStorage.getItem('childClosed'))).toBe('1');
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+});
+
+test('窗口交接失去锁且通知丢失，重载后只允许手动打开无原路径的备份', async ({ page, context }) => {
+  const child = await context.newPage();
+  await child.addInitScript(() => {
+    window.addEventListener('storage', (event) => event.stopImmediatePropagation(), true);
+    const request = navigator.locks.request.bind(navigator.locks);
+    Object.defineProperty(navigator.locks, 'request', {
+      value: (name: string, work: LockGrantedCallback) => name.startsWith('folia.transfer.')
+        ? Promise.reject(new DOMException('lock blocked', 'SecurityError')) : request(name, work),
+    });
+  });
+  await startMergeBack(page, child, '/synthetic/副本.md');
+  await deliverMerge(page, child);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
+  const recover = child.getByRole('button', { name: '打开备份副本' });
+  await expect(recover).toBeVisible({ timeout: 15000 });
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  await child.reload();
+  await expect(recover).toBeVisible();
+  await expect(child.locator('.cm-content')).toHaveCount(0);
+  await recover.click();
+  await expect(child.locator('.cm-content')).toHaveText('副本原文待移交');
+  await expect(recover).toHaveCount(0);
+  await child.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  const recovered = await child.evaluate(() => {
+    const label = new URLSearchParams(location.search).get('label');
+    const session = JSON.parse(localStorage.getItem('folia.session.v1.window.' + label)!);
+    return session.tabs.find((tab: { id: string }) => tab.id === session.activeTabId);
+  });
+  expect(recovered.id).not.toBe('sibling');
+  expect(recovered.file).toMatchObject({ path: '', dirty: true, content: '副本原文待移交' });
   await expect(page.locator('.cm-content')).toHaveText('副本原文待移交');
 });
 

@@ -10,6 +10,7 @@ import {
   clearSession,
   SESSION_STORAGE_KEY,
   SESSION_PERSIST_MAX_BYTES,
+  TransferUnconfirmedError,
 } from './sessionStore';
 import type { SessionState, PersistedSession } from '../types/session';
 import { createEmptyFile, type OpenedFile } from '../types/document';
@@ -193,6 +194,40 @@ describe('窗口移交回执', () => {
       remove.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it.each(['读取失败', '快照损坏', '取锁失败'])('%s 时不能将未知结果降级为拒收', async (failure) => {
+    vi.useFakeTimers();
+    const read = vi.spyOn(localStorage, 'getItem');
+    try {
+      const ticket = { id: failure, expiresAt: Date.now() + 4000 };
+      const pending = awaitTransferReceipt('main', ticket, async () => {});
+      const result = expect(pending).rejects.toBeInstanceOf(TransferUnconfirmedError);
+      if (failure === '读取失败') {
+        read.mockImplementation(() => { throw new DOMException('blocked', 'SecurityError'); });
+      } else if (failure === '快照损坏') {
+        localStorage.setItem(SESSION_STORAGE_KEY, '{');
+      } else {
+        vi.stubGlobal('navigator', { locks: { request: async () => { throw new Error('blocked'); } } });
+      }
+      await vi.advanceTimersByTimeAsync(8000);
+      await result;
+      read.mockRestore();
+      expect(localStorage.getItem('folia.transfer.' + ticket.id)).toBe('pending');
+    } finally {
+      read.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('尚未确认的备份单独保存，超额后不被部分写入覆盖', () => {
+    const draft = makeTab('pending', '原稿', true);
+    const next = { ...emptySession(), transferBackups: [draft] };
+    expect(saveSession(next)).toBe(true);
+    expect(loadSession()).toEqual(next);
+    const huge = makeTab('big', 'x'.repeat(SESSION_PERSIST_MAX_BYTES + 1), true);
+    expect(saveSession({ ...next, tabs: [makeTab('a'), huge] })).toBe(false);
+    expect(loadSession()).toEqual(next);
   });
 
   it('只有接收快照落盘、窗口来不及回信时，源窗口也能识别正确的回执', async () => {

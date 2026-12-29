@@ -6,7 +6,7 @@ import type { OpenedFile } from '../types/document';
 import { createEmptyFile } from '../types/document';
 import type { Tab, EditorMode, RightPanelMode } from '../types/session';
 import { sessionReducer, bootstrapSessionForWindow, sessionForWindowClose, newTabId } from './sessionReducer';
-import { acceptTabTransfer, awaitTransferReceipt, clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot } from '../services/sessionStore';
+import { acceptTabTransfer, awaitTransferReceipt, clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot, TransferUnconfirmedError } from '../services/sessionStore';
 import {
   closeTabWindow,
   onTabMergeBack,
@@ -49,6 +49,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     // 新窗口从专属快照读取，旧版移交只从主会话挑选 URL 指定的标签。
     const ownSnapshot = windowLabel !== 'main' && storedSnapshot(windowLabel) !== null;
     const loaded = loadSession(ownSnapshot ? windowLabel : 'main');
+    if (windowLabel !== 'main' && !ownSnapshot) delete loaded.transferBackups;
     const ids = ownSnapshot && initialTabIds.length ? loaded.tabs.map((tab) => tab.id) : initialTabIds;
     return bootstrapSessionForWindow(loaded, windowLabel, ids, reopenLastFile);
   });
@@ -67,7 +68,8 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     // 交接中的标签已从编辑区撤下，防抖和 pagehide 快照仍须保留它。
     const pending = Array.from(transferring.current.values()).filter((tab) =>
       !snapshot.tabs.some((item) => item.id === tab.id));
-    const backup = pending.length ? { ...snapshot, tabs: [...snapshot.tabs, ...pending] } : snapshot;
+    const backup = pending.length
+      ? { ...snapshot, transferBackups: [...(snapshot.transferBackups ?? []), ...pending] } : snapshot;
     const ok = saveSession(backup, windowLabel, { transferReceipt, requireComplete: requireComplete || pending.length > 0 });
     if (ok) {
       // 只有主窗口已保存合并结果，才能清理旧窗口的那一份。
@@ -122,17 +124,20 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
       tab.file.dirty || (!tab.file.path && !!tab.file.content) ||
       (remaining ? remaining.includes(tab.id) : reopenLastFile)
     ));
-    if (incoming.length === 0) {
+    if (incoming.length === 0 && !snapshot.transferBackups?.length) {
       clearSession(label, raw);
       return;
     }
     // 防止收到关闭通知后紧接着 pagehide，把合并前的状态写回并清掉唯一副本。
     flushEditor?.();
-    flushSync(() => dispatch({
-      type: 'windowClosed',
-      remainingTabIds: incoming.map((tab) => tab.id),
-      tabsById: Object.fromEntries(incoming.map((tab) => [tab.id, tab])),
-    }));
+    flushSync(() => {
+      if (snapshot.transferBackups?.length) dispatch({ type: 'holdTransferBackups', backups: snapshot.transferBackups });
+      dispatch({
+        type: 'windowClosed',
+        remainingTabIds: incoming.map((tab) => tab.id),
+        tabsById: Object.fromEntries(incoming.map((tab) => [tab.id, tab])),
+      });
+    });
     recovered.current.set(label, raw);
     if (!persist(stateRef.current)) setPersistFailedAt(Date.now());
   }, [persist, reopenLastFile, windowLabel, flushEditor]);
@@ -158,17 +163,22 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     const current = stateRef.current;
     const index = current.tabs.indexOf(tab);
     if (index < 0 || transferring.current.has(tab.id) || closing.current) return false;
-    // 已有窗口没有预先写好的独立快照。发出事件前必须先存下源窗口的最新输入。
-    if (closeIfEmpty && !persist(current, undefined, true)) {
+    // 先将原稿存为不自动打开的备份。即使交接时刷新页面，也不会恢复第二个可写原件。
+    transferring.current.set(tab.id, tab);
+    if (closeIfEmpty && !persist({ ...current, tabs: current.tabs.filter((t) => t !== tab) }, undefined, true)) {
+      transferring.current.delete(tab.id);
       setPersistFailedAt(Date.now());
       return false;
     }
-    transferring.current.set(tab.id, tab);
     flushSync(() => dispatch({ type: 'removeTabById', id: tab.id }));
     const placeholderId = current.tabs.length === 1 ? stateRef.current.activeTabId : undefined;
     try {
       await send();
     } catch (error) {
+      if (error instanceof TransferUnconfirmedError) {
+        flushSync(() => dispatch({ type: 'holdTransferBackups', backups: [tab] }));
+        return false;
+      }
       flushSync(() => dispatch({
         type: 'restoreTransfer', tab, index, active: current.activeTabId === tab.id, placeholderId,
       }));
@@ -391,7 +401,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
       const label = makeTabWindowLabel(id, windowLabel);
       const payload: TabTearOffPayload = { tabId: id, sourceLabel: windowLabel, dirty: tab.file.dirty };
       // 先给目标窗口一份完整快照。不能让主窗口下一次防抖先于子窗口启动而删除待移交正文。
-      if (storedSnapshot(label) !== null || !saveSession({ ...current, tabs: [tab], activeTabId: id }, label)) {
+      if (storedSnapshot(label) !== null || !saveSession({ recentFiles: current.recentFiles, tabs: [tab], activeTabId: id }, label)) {
         setPersistFailedAt(Date.now());
         return false;
       }
@@ -433,6 +443,11 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     editorMode: (activeTab?.editorMode ?? 'wysiwyg') as EditorMode,
     rightPanelMode: (activeTab?.rightPanelMode ?? 'none') as RightPanelMode,
     showHomePage: activeTab?.isPlaceholder ?? false,
+    transferBackup: state.transferBackups?.[0],
+    openTransferCopy: (backup: Tab, file: OpenedFile) => {
+      flushEditor?.();
+      dispatch({ type: 'openTransferCopy', backup, file });
+    },
     // 最近一次会话持久化失败的时间戳（null = 正常）。StatusBar 据此提示 ISS-198。
     persistFailedAt,
     openInNewTab,

@@ -19,6 +19,24 @@ function stateWith(tabs: SessionState['tabs'], activeTabId?: string): SessionSta
 }
 
 describe('窗口关闭确认后的恢复内容', () => {
+  it('待核实的原件不会在重启后开放编辑，手动恢复只生成一份无路径副本', () => {
+    const backup = makeTabFromFile(file('移交.md', '完整正文', true));
+    const loaded = { ...stateWith([]), transferBackups: [backup] };
+    for (const label of ['main', 'tab-window-demo']) {
+      const state = bootstrapSessionForWindow(loaded, label, [backup.id], false);
+      expect(state.tabs).toHaveLength(1);
+      expect(state.tabs[0].isPlaceholder).toBe(true);
+      expect(sessionForWindowClose(state, new Map())?.transferBackups).toEqual([backup]);
+      const action = { type: 'openTransferCopy' as const, backup, file: backup.file };
+      const next = sessionReducer(state, action);
+      expect(next.transferBackups).toEqual([]);
+      expect(next.tabs).toHaveLength(1);
+      expect(next.tabs[0].id).not.toBe(backup.id);
+      expect(next.tabs[0].file).toMatchObject({ path: '', name: '移交 (2).md', dirty: true, content: '完整正文' });
+      expect(sessionReducer(next, action)).toBe(next);
+    }
+  });
+
   it('两份同 ID 草稿冲突时保留两份，回收的副本不能自动覆盖原路径', () => {
     const original = makeTabFromFile(file('笔记.md', '主窗口修改', true));
     const incoming = { ...original, file: { ...original.file, content: '独立窗口修改' } };

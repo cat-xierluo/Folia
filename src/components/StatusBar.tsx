@@ -14,6 +14,8 @@ type StatusBarProps = {
   pathInvalid?: boolean;
   /** ISS-198：最近一次会话持久化失败的时间戳（null = 正常）。非 null 时提示「会话未能持久化」。 */
   sessionPersistFailedAt?: number | null;
+  transferBackupName?: string;
+  onOpenTransferCopy?: () => void;
   /** 大文件重读期间为 true，提示「重新加载中」。 */
   reloading?: boolean;
   /** pathInvalid 时点击「另存为」的回调。 */
@@ -38,6 +40,8 @@ export function StatusBar({
   draftPersisted,
   pathInvalid,
   sessionPersistFailedAt,
+  transferBackupName,
+  onOpenTransferCopy,
   reloading,
   onSaveAs,
   externalChangeBlocked,
@@ -132,6 +136,14 @@ export function StatusBar({
         >
           <Copy size={13} />
         </button>
+      )}
+      {onOpenTransferCopy && (
+        <span className="status-notice status-notice--warn" data-notice="transfer" role="status">
+          {t('transferUnconfirmed')}
+          <button type="button" className="status-notice-action" title={transferBackupName} onClick={onOpenTransferCopy}>
+            {t('openTransferCopy')}
+          </button>
+        </span>
       )}
       {notice && (
         <span
