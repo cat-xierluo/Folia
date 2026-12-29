@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isAlreadyNotifiedFileError, matchesWrittenDocument, openPath, saveFile, saveFileAs } from './fileService';
+import { webcrypto } from 'node:crypto';
+import { isAlreadyNotifiedFileError, matchesDiskVersion, openPath, saveFile, saveFileAs } from './fileService';
 import { createEmptyFile } from '../types/document';
 import type { OpenedFile } from '../types/document';
 
@@ -55,6 +56,7 @@ function arrayBufferOf(value: string): ArrayBuffer {
 describe('fileService', () => {
   afterEach(() => {
     delete (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -78,6 +80,7 @@ describe('fileService', () => {
       content: '# 双击打开\n正文',
       dirty: false,
       lastSavedContent: '# 双击打开\n正文',
+      diskBaseline: 'utf8',
       fileType: 'markdown',
     });
   });
@@ -238,12 +241,34 @@ describe('fileService', () => {
     expect(file.dirty).toBe(true);
   });
 
+  it('打开时记录原件字节，转码后的相同正文不能冒充原始版本', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    vi.stubGlobal('crypto', webcrypto);
+    const raw = Uint8Array.from([0xd6, 0xd0, 0xce, 0xc4]); // GBK 的“中文”
+    tauriCoreMock.invoke.mockResolvedValueOnce(raw).mockResolvedValueOnce(raw).mockResolvedValueOnce(arrayBufferOf('中文'));
+    const file = await openPath('/synthetic/编码.md', 'GBK');
+    expect(file.content).toBe('中文');
+    expect(file.diskBaseline).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(await matchesDiskVersion(file)).toBe(true);
+    expect(await matchesDiskVersion(file)).toBe(false);
+  });
+
+  it('无法记录非标准字节的摘要时仍可阅读，不允许静默写回', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    vi.stubGlobal('crypto', {});
+    tauriCoreMock.invoke.mockResolvedValueOnce(arrayBufferOf('\uFEFF原文'));
+    const file = await openPath('/synthetic/带标记.md');
+    expect(file.content).toBe('原文');
+    expect(await matchesDiskVersion(file)).toBe(false);
+    expect(tauriCoreMock.invoke).toHaveBeenCalledTimes(1);
+  });
+
   it('回执核对逐字节区分 BOM、同长度修改及装载后等价的图片地址', async () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
-    const file = { path: '/synthetic/原稿.md', content: '甲 ![图](./x%20y.png)' };
+    const file = { path: '/synthetic/原稿.md', content: '甲 ![图](./x%20y.png)', diskBaseline: 'utf8' as const };
     for (const text of [file.content, '\uFEFF' + file.content, file.content.replace('甲', '乙'), file.content.replace('%20', ' ')]) {
       tauriCoreMock.invoke.mockResolvedValueOnce(arrayBufferOf(text));
-      expect(await matchesWrittenDocument(file)).toBe(text === file.content);
+      expect(await matchesDiskVersion(file)).toBe(text === file.content);
     }
   });
 

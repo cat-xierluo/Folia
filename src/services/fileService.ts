@@ -37,16 +37,34 @@ function decodeText(data: Uint8Array, encoding: DefaultEncoding): string {
   return new TextDecoder(label).decode(data);
 }
 
-// write_opened_document 将字符串按 UTF-8 原样写入。回执验证不能使用打开文件的
-// 首选编码、BOM 处理或 Markdown 归一化，否则不同的文件也可能比较为相同。
-export async function matchesWrittenDocument(file: Pick<OpenedFile, 'path' | 'content'>): Promise<boolean> {
-  const actual = await readDocumentBytes(file.path);
-  const expected = new TextEncoder().encode(file.content);
+function matchesUtf8(actual: Uint8Array, content: string): boolean {
+  const expected = new TextEncoder().encode(content);
   if (actual.byteLength !== expected.byteLength) return false;
   for (let i = 0; i < actual.byteLength; i++) {
     if (actual[i] !== expected[i]) return false;
   }
   return true;
+}
+
+// 编码转换、BOM 处理和图片地址归一化都可能丢失原始表示。只在这些情况下
+// 保存摘要，避免再把整份原文塞进会话。摘要不可用时仍能打开，禁止无依据写回。
+async function originalDigest(bytes: Uint8Array): Promise<OpenedFile['diskBaseline']> {
+  if (!globalThis.crypto?.subtle) return undefined;
+  try {
+    const buffer = bytes.buffer instanceof ArrayBuffer && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer : toArrayBuffer(bytes);
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    return `sha256:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function matchesDiskVersion(file: Pick<OpenedFile, 'path' | 'content' | 'diskBaseline'>): Promise<boolean> {
+  if (!file.diskBaseline) return false;
+  const actual = await readDocumentBytes(file.path);
+  if (file.diskBaseline === 'utf8') return matchesUtf8(actual, file.content);
+  return file.diskBaseline === await originalDigest(actual);
 }
 
 function toArrayBuffer(data: Uint8Array): ArrayBuffer {
@@ -164,7 +182,8 @@ async function readPath(path: string, encoding: DefaultEncoding): Promise<Opened
       return { path, name, content: '', dirty: false, lastSavedContent: '', fileType: 'docx', docxHtml };
     }
 
-    const content = await readTextWithEncoding(path, encoding);
+    const bytes = isTauriRuntime() ? await readDocumentBytes(path) : undefined;
+    const content = bytes ? decodeText(bytes, encoding) : await readTextWithEncoding(path, encoding);
     const fileType = ext === 'html' || ext === 'htm' ? 'html' as const : 'markdown' as const;
 
     // ISS-194 / DEC-140：转录 / 导出工具常产出 `![…](./含 空格/xxx.webp)` 这类
@@ -181,7 +200,8 @@ async function readPath(path: string, encoding: DefaultEncoding): Promise<Opened
       ? normalizeMarkdownImagePaths(content)
       : content;
 
-    return { path, name, content: normalizedContent, dirty: false, lastSavedContent: normalizedContent, fileType };
+    const diskBaseline = !bytes ? undefined : matchesUtf8(bytes, normalizedContent) ? 'utf8' : await originalDigest(bytes);
+    return { path, name, content: normalizedContent, dirty: false, lastSavedContent: normalizedContent, fileType, diskBaseline };
   } catch (error) {
     // 超大文件由后端在读取前拒绝；这里给出可见提示后再向上抛出（ISS-159）。
     await notifyOversizedFileIfApplicable(error, name);
@@ -250,7 +270,7 @@ async function commitDocument(file: OpenedFile, path: string, prepare?: PrepareC
     } else {
       await writeTextFile(path, content);
     }
-    const saved = { ...file, path, name, content, dirty: false, lastSavedContent: content, lastSavedAsUtf8: true };
+    const saved: OpenedFile = { ...file, path, name, content, dirty: false, lastSavedContent: content, diskBaseline: 'utf8' };
     delete saved.resourceBasePath;
     return saved;
   } catch (error) {

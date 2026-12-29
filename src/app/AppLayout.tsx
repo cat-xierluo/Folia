@@ -710,7 +710,7 @@ export function AppLayout() {
     if (!before.path || before.path !== written.path || current.path !== before.path || tab.pathInvalid
       || current.lastSavedContent !== expected.lastSavedContent || hasExternalConflict(tab)) return;
     const rebased = {
-      ...current, lastSavedContent: written.content, lastSavedAsUtf8: written.lastSavedAsUtf8,
+      ...current, lastSavedContent: written.content, diskBaseline: written.diskBaseline,
       dirty: current.content !== written.content,
     };
     saveRevisions.current.set(current, rebased);
@@ -719,10 +719,11 @@ export function AppLayout() {
 
   // 写入已送至原生层时无法撤回。自己的写入也可能产生通知，只有确认当前
   // 磁盘仍为这次提交的正文，且核对期间没有再变，才接受这份回执。
-  const matchesLatestDisk = useCallback(async (written: Pick<OpenedFile, 'path' | 'content'>) => {
+  const matchesLatestDisk = useCallback(async (written: Pick<OpenedFile, 'path' | 'content' | 'diskBaseline'>) => {
+    if (!written.diskBaseline) return false;
     const latest = externalVersions.current.get(written.path);
-    const { matchesWrittenDocument } = await import('../services/fileService');
-    const matches = await matchesWrittenDocument(written).catch(() => false);
+    const { matchesDiskVersion } = await import('../services/fileService');
+    const matches = await matchesDiskVersion(written).catch(() => false);
     return matches && externalVersions.current.get(written.path) === latest;
   }, []);
 
@@ -1444,14 +1445,12 @@ export function AppLayout() {
       const isCurrent = () => !cancelled && !blocked() && currentTab()?.file === file
         && externalVersions.current.get(file.path) === version;
       void import('../services/fileService')
-        .then(({ openPath, saveFile }) => saveFile(file, async (path, source) => {
+        .then(({ saveFile }) => saveFile(file, async (path, source) => {
           if (!isCurrent()) return null;
           const tab = currentTab();
           if (tab?.autoSaveGuard === 'verify') {
             // 进入同一路径的写入队列后再核对，且先于图片落盘。读盘失败也不能覆盖。
-            const matches = file.lastSavedAsUtf8
-              ? await matchesLatestDisk({ path, content: file.lastSavedContent })
-              : await openPath(path, settings.defaultEncoding).then((disk) => disk.content === file.lastSavedContent, () => false);
+            const matches = await matchesLatestDisk({ path, content: file.lastSavedContent, diskBaseline: file.diskBaseline });
             if (!isCurrent()) return null;
             if (!matches) {
               guardTabs([tab]);
@@ -1476,7 +1475,7 @@ export function AppLayout() {
       cancelled = true;
       window.clearTimeout(timeout);
     };
-  }, [file, activeTabId, activeTab?.autoSaveGuard, settings.autoSave, settings.defaultEncoding,
+  }, [file, activeTabId, activeTab, settings.autoSave,
     applyWriteResult, reloading, activePathInvalid, prepareContent, guardTabs, matchesLatestDisk]);
 
   useEffect(() => {

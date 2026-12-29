@@ -39,7 +39,8 @@ function protectReceivingTabs(current: Tab[], incoming: Tab[]): Tab[] {
     if (unresolved.some((other) => other.id === tab.id && other.file.path === tab.file.path)) {
       return { ...tab, autoSaveGuard: 'conflict' };
     }
-    if (!tab.autoSaveGuard && unresolved.some((other) => other.file.path === tab.file.path)) {
+    // 重复回收也换一份标签快照。旧核对可能仍在途，自动保存须为新通知重新调度。
+    if (tab.autoSaveGuard !== 'dismissed' && unresolved.some((other) => other.file.path === tab.file.path)) {
       return { ...tab, autoSaveGuard: 'verify' };
     }
     return tab;

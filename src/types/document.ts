@@ -6,8 +6,8 @@ export interface OpenedFile {
   content: string;
   dirty: boolean;
   lastSavedContent: string;
-  /** 本应用写出的基线可直接按 UTF-8 字节比较。打开时得到的正文可能经过转码或路径归一化。 */
-  lastSavedAsUtf8?: boolean;
+  /** 原始字节可由 lastSavedContent 还原时用 utf8，否则保存原件摘要。旧会话可能没有基线。 */
+  diskBaseline?: 'utf8' | `sha256:${string}`;
   fileType: 'markdown' | 'html' | 'docx';
   docxHtml?: string;
 }

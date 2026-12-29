@@ -8,6 +8,7 @@ async function openDocument(page: Page, content: string, options: {
   missing?: boolean;
   untitled?: boolean;
   dirty?: boolean;
+  legacyBaseline?: boolean;
   autoSave?: boolean;
   defaultEncoding?: 'UTF-8' | 'GBK' | 'GB18030';
   pauseFirstAsset?: boolean;
@@ -45,6 +46,7 @@ async function openDocument(page: Page, content: string, options: {
           file: {
             path, name, content, dirty: !!options.dirty, fileType: options.docx ? 'docx' : 'markdown',
             lastSavedContent: options.lastSavedContent ?? (options.dirty ? '' : content),
+            diskBaseline: options.legacyBaseline ? undefined : 'utf8',
           },
           editorMode: options.editor ?? (options.untitled && !options.dirty ? 'wysiwyg' : 'source'),
           rightPanelMode: options.wordPreview ? 'word' : 'none',
@@ -52,7 +54,7 @@ async function openDocument(page: Page, content: string, options: {
           id: 'sibling', isPlaceholder: false, draftPersisted: true,
           file: {
             path: options.siblingPath ?? '', name: '副本.md', content: '副本原文', fileType: 'markdown',
-            dirty: !options.cleanSibling, lastSavedContent: options.cleanSibling ? '副本原文' : '',
+            dirty: !options.cleanSibling, lastSavedContent: options.cleanSibling ? '副本原文' : '', diskBaseline: 'utf8',
           },
           editorMode: 'source', rightPanelMode: 'none',
         }] : [])],
@@ -565,22 +567,26 @@ for (const phase of ['准备图片', '等待回执']) {
   });
 }
 
+async function recoverConflict(page: Page, id: string, content: string) {
+  await page.evaluate(({ id, content }) => {
+    const label = 'tab-window-collision';
+    const cached = JSON.parse(localStorage.getItem('folia.session.v1')!);
+    const tab = cached.tabs.find((item: {id: string}) => item.id === id);
+    tab.autoSaveGuard = 'conflict';
+    localStorage.setItem('test-disk:' + tab.file.path, content);
+    localStorage.setItem('folia.session.v1.window.' + label, JSON.stringify({ ...cached, tabs: [tab], activeTabId: id }));
+    window.dispatchEvent(new CustomEvent('synthetic-event', {
+      detail: { event: 'window:closed', payload: { label, remainingTabIds: [id] } },
+    }));
+  }, { id, content });
+}
+
 test('旧回执不能清掉同 ID 标签从另一窗口带回的冲突', async ({ page }) => {
   await openDocument(page, '手动保存稿', { dirty: true, pauseFirstReceipt: true });
   await expect(page.locator('.cm-content')).toHaveText('手动保存稿');
   await page.getByRole('button', { name: '保存当前文件' }).click();
   await expect.poll(() => diskText(page)).toBe('手动保存稿');
-  await page.evaluate(() => {
-    const label = 'tab-window-collision';
-    const cached = JSON.parse(localStorage.getItem('folia.session.v1')!);
-    const tab = cached.tabs.find((item: {id: string}) => item.id === 'sample');
-    tab.autoSaveGuard = 'conflict';
-    localStorage.setItem('test-disk:' + tab.file.path, '来自外部的新版本');
-    localStorage.setItem('folia.session.v1.window.' + label, JSON.stringify(cached));
-    window.dispatchEvent(new CustomEvent('synthetic-event', {
-      detail: { event: 'window:closed', payload: { label, remainingTabIds: ['sample'] } },
-    }));
-  });
+  await recoverConflict(page, 'sample', '来自外部的新版本');
   const reload = page.getByRole('button', { name: '放弃本地并重载' });
   await expect(reload).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event('release-receipt')));
@@ -635,8 +641,75 @@ test('外部程序改成未转义空格，装载后图片地址等价也不能�
   expect(await diskText(page)).toBe('![图](./图 片.png)');
 });
 
+for (const changed of [true, false]) {
+  test(`核对被同路径回收通知打断后重新读取，${changed ? '原件变化则拦截' : '版本一致则保存'}`, async ({ page }) => {
+    await openDocument(page, '活动草稿', {
+      dirty: true, autoSave: true, diskContent: '原件', lastSavedContent: '原件',
+      sibling: true, siblingPath: '/synthetic/样本.md', pauseFirstRead: true,
+    });
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
+    await recoverConflict(page, 'sibling', changed ? '新的外部版本' : '原件');
+    await page.evaluate(() => window.dispatchEvent(new Event('release-read')));
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('reads'))).toBe('2');
+    await expect(page.locator('.cm-content')).toHaveText('活动草稿');
+    if (changed) {
+      await expectAutoSaveBlocked(page);
+      expect(await diskText(page)).toBe('新的外部版本');
+    } else {
+      await expect.poll(() => diskText(page)).toBe('活动草稿');
+      expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('writes')!).length)).toBe(1);
+    }
+  });
+}
+
+const escaped = '![图](./图%20片.png)';
+const unescaped = '![图](./图 片.png)';
+for (const [mode, before, after] of [
+  ['外部添加 BOM', escaped, '\uFEFF' + escaped],
+  ['外部移除 BOM', '\uFEFF' + escaped, escaped],
+  ['外部改为空格', escaped, unescaped],
+  ['外部改为转义', unescaped, escaped],
+  ['原始字节未变', unescaped, unescaped],
+] as const) {
+  test(`打开文件后收到其他标签带回的冲突，按磁盘字节核对：${mode}`, async ({ page }) => {
+    await openDocument(page, '第一份', { autoSave: true, diskContent: before });
+    await expect(page.locator('.cm-content')).toHaveText('第一份');
+    await page.getByRole('button', { name: '打开文件', exact: true }).click();
+    await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+    await page.getByRole('button', { name: '源码模式' }).click();
+    const editor = page.locator('.cm-content');
+    await expect(editor).toHaveText(escaped);
+    await editor.click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('补充');
+    await recoverConflict(page, 'sample', after);
+    await expect(editor).toHaveText(escaped + '补充');
+    if (before === after) {
+      await expect.poll(() => diskText(page)).toBe(escaped + '补充');
+    } else {
+      await expectAutoSaveBlocked(page);
+      expect(await diskText(page)).toBe(after);
+    }
+  });
+}
+
+test('旧会话缺少可核验的字节基线时保留草稿，明确保存后恢复自动写入', async ({ page }) => {
+  await openDocument(page, '旧草稿', {
+    dirty: true, autoSave: true, lastSavedContent: '原件', diskContent: '原件', legacyBaseline: true,
+  });
+  await expectAutoSaveBlocked(page);
+  await expect(page.locator('.status-notice')).toContainText('版本无法核对');
+  expect(await diskText(page)).toBe('原件');
+  await page.getByRole('button', { name: '保存当前文件' }).click();
+  await expect.poll(() => diskText(page)).toBe('旧草稿');
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('继续');
+  await expect.poll(() => diskText(page)).toBe('旧草稿继续');
+});
+
 for (const reason of ['外部已修改', '无法读盘']) {
-  test(`旧会话的未保存稿首次自动保存时${reason}，保留草稿并拦截写入`, async ({ page }) => {
+  test(`恢复的未保存稿首次自动保存时${reason}，保留草稿并拦截写入`, async ({ page }) => {
     await openDocument(page, '本地旧稿', {
       dirty: true, autoSave: true, lastSavedContent: '之前保存', diskContent: '外部新稿', missing: reason === '无法读盘',
     });
