@@ -29,6 +29,23 @@ export function needsRecovery(tab: Tab): boolean {
   return tab.file.dirty || hasExternalConflict(tab) || (!tab.file.path && tab.file.content.length > 0);
 }
 
+// 两个窗口可能只有一方收到了磁盘通知。同 ID 的旧备份继承冲突，其他同路径
+// 标签可能已有较新的基线，先核对再决定能否自动写入。
+function protectReceivingTabs(current: Tab[], incoming: Tab[]): Tab[] {
+  const unresolved = incoming.filter((tab) => tab.file.path && hasExternalConflict(tab));
+  if (!unresolved.length) return current;
+  return current.map((tab) => {
+    if (tab.file.fileType === 'docx' || tab.autoSaveGuard === 'conflict') return tab;
+    if (unresolved.some((other) => other.id === tab.id && other.file.path === tab.file.path)) {
+      return { ...tab, autoSaveGuard: 'conflict' };
+    }
+    if (!tab.autoSaveGuard && unresolved.some((other) => other.file.path === tab.file.path)) {
+      return { ...tab, autoSaveGuard: 'verify' };
+    }
+    return tab;
+  });
+}
+
 function detachedCopy(source: Tab, file: OpenedFile): Tab {
   const copy = makeTabFromFile(file.fileType === 'docx' ? file : {
     ...file, resourceBasePath: file.path || file.resourceBasePath, path: '', lastSavedContent: '',
@@ -284,32 +301,28 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case 'receiveTab': {
       // 收到其他窗口移交的 tab。已存在（id 碰撞）时直接 ignore，避免重复。
       if (state.tabs.some((t) => t.id === action.tab.id)) return state;
-      return { ...state, tabs: [...state.tabs, guardRestoredTab(action.tab)], activeTabId: action.tab.id };
+      const kept = protectReceivingTabs(state.tabs, [action.tab]);
+      return { ...state, tabs: [...kept, guardRestoredTab(action.tab)], activeTabId: action.tab.id };
     }
     case 'windowClosed': {
       // 收回独立窗口残余标签。异常退出发生在移交前后时，主窗口也可能留有同 ID 旧备份。
       if (action.remainingTabIds.length === 0) return state;
       const newTabs: Tab[] = [];
-      const conflicts = new Set<string>();
-      for (const id of action.remainingTabIds) {
-        const cached = action.tabsById[id];
-        if (!cached) continue;
-        const existing = state.tabs.find((t) => t.id === id);
+      const incoming = action.remainingTabIds.map((id) => action.tabsById[id]).filter(Boolean);
+      const kept = protectReceivingTabs(state.tabs, incoming);
+      for (const cached of incoming) {
+        const existing = state.tabs.find((t) => t.id === cached.id);
         if (!existing) {
           newTabs.push(guardRestoredTab(cached));
           continue;
         }
         const file = cached.file;
         if (file.fileType === 'docx' || !needsRecovery(cached)) continue;
-        // 异常退出时两份正文可能完全相同，只有被回收的一份知道磁盘发生过变化。
-        if (file.path && existing.file.path === file.path && hasExternalConflict(cached)
-          && existing.autoSaveGuard !== 'conflict') conflicts.add(id);
         if (existing.file.content === file.content && existing.file.path === file.path) continue;
         // 两个版本没有可靠的先后顺序。保留原标签，另开无路径副本，避免自动写回同一路径。
         newTabs.push(detachedCopy(cached, file));
       }
-      if (newTabs.length === 0 && conflicts.size === 0) return state;
-      const kept = state.tabs.map((tab) => conflicts.has(tab.id) ? { ...tab, autoSaveGuard: 'conflict' as const } : tab);
+      if (newTabs.length === 0 && kept === state.tabs) return state;
       return { ...state, tabs: [...kept, ...newTabs], activeTabId: newTabs[0]?.id ?? state.activeTabId };
     }
     default:

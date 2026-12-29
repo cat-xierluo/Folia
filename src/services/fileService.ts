@@ -37,6 +37,18 @@ function decodeText(data: Uint8Array, encoding: DefaultEncoding): string {
   return new TextDecoder(label).decode(data);
 }
 
+// write_opened_document 将字符串按 UTF-8 原样写入。回执验证不能使用打开文件的
+// 首选编码、BOM 处理或 Markdown 归一化，否则不同的文件也可能比较为相同。
+export async function matchesWrittenDocument(file: Pick<OpenedFile, 'path' | 'content'>): Promise<boolean> {
+  const actual = await readDocumentBytes(file.path);
+  const expected = new TextEncoder().encode(file.content);
+  if (actual.byteLength !== expected.byteLength) return false;
+  for (let i = 0; i < actual.byteLength; i++) {
+    if (actual[i] !== expected[i]) return false;
+  }
+  return true;
+}
+
 function toArrayBuffer(data: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(data.byteLength);
   copy.set(data);
@@ -229,15 +241,16 @@ async function commitDocument(file: OpenedFile, path: string, prepare?: PrepareC
       const { rebaseDocumentResources } = await import('./rebaseDocumentResources');
       source = await rebaseDocumentResources(source, file.resourceBasePath, path, file.fileType);
     }
+    // 先加载原生入口，避免准备函数确认版本后再等待模块加载。
+    const invoke = isTauriRuntime() ? (await import('@tauri-apps/api/core')).invoke : undefined;
     const content = prepare ? await prepare(path, source) : source;
     if (content === null) return file;
-    if (isTauriRuntime()) {
-      const { invoke } = await import('@tauri-apps/api/core');
+    if (invoke) {
       await invoke('write_opened_document', { path, content });
     } else {
       await writeTextFile(path, content);
     }
-    const saved = { ...file, path, name, content, dirty: false, lastSavedContent: content };
+    const saved = { ...file, path, name, content, dirty: false, lastSavedContent: content, lastSavedAsUtf8: true };
     delete saved.resourceBasePath;
     return saved;
   } catch (error) {

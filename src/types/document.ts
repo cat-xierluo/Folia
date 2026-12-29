@@ -6,6 +6,8 @@ export interface OpenedFile {
   content: string;
   dirty: boolean;
   lastSavedContent: string;
+  /** 本应用写出的基线可直接按 UTF-8 字节比较。打开时得到的正文可能经过转码或路径归一化。 */
+  lastSavedAsUtf8?: boolean;
   fileType: 'markdown' | 'html' | 'docx';
   docxHtml?: string;
 }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isAlreadyNotifiedFileError, openPath, saveFile, saveFileAs } from './fileService';
+import { isAlreadyNotifiedFileError, matchesWrittenDocument, openPath, saveFile, saveFileAs } from './fileService';
 import { createEmptyFile } from '../types/document';
 import type { OpenedFile } from '../types/document';
 
@@ -236,6 +236,15 @@ describe('fileService', () => {
     await expect(saveFile(file, prepare)).rejects.toThrow('图片未写入');
     expect(tauriCoreMock.invoke).not.toHaveBeenCalled();
     expect(file.dirty).toBe(true);
+  });
+
+  it('回执核对逐字节区分 BOM、同长度修改及装载后等价的图片地址', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    const file = { path: '/synthetic/原稿.md', content: '甲 ![图](./x%20y.png)' };
+    for (const text of [file.content, '\uFEFF' + file.content, file.content.replace('甲', '乙'), file.content.replace('%20', ' ')]) {
+      tauriCoreMock.invoke.mockResolvedValueOnce(arrayBufferOf(text));
+      expect(await matchesWrittenDocument(file)).toBe(text === file.content);
+    }
   });
 
   it('同路径的两个保存按请求顺序准备并写入，不同路径可同时保存', async () => {

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState }
 import { flushSync } from 'react-dom';
 import type { OpenedFile } from '../types/document';
 import { createEmptyFile } from '../types/document';
-import type { Tab, EditorMode, RightPanelMode } from '../types/session';
+import { hasExternalConflict, type Tab, type EditorMode, type RightPanelMode } from '../types/session';
 import { sessionReducer, bootstrapSessionForWindow, sessionForWindowClose, newTabId, needsRecovery } from './sessionReducer';
 import { acceptTabTransfer, awaitTransferReceipt, clearSession, loadSession, savedWindowLabels, saveSession, storedSnapshot, TransferUnconfirmedError } from '../services/sessionStore';
 import {
@@ -42,7 +42,12 @@ export interface CloseOptions {
  * 多标签会话 hook。状态转换走纯函数 sessionReducer（已单测覆盖），
  * 本 hook 负责：初始化（启动恢复）、debounce 持久化草稿、派生 activeFile/editorMode 等。
  */
-export function useSession(reopenLastFile = true, prepareTransfer?: (id: string) => boolean, flushEditor?: () => void) {
+export function useSession(
+  reopenLastFile = true,
+  prepareTransfer?: (id: string) => boolean,
+  flushEditor?: () => void,
+  onRecoveredConflict?: (path: string) => void,
+) {
   const [windowLabel] = useState(detectCurrentWindowLabel);
   const [state, dispatch] = useReducer(sessionReducer, undefined, () => {
     const initialTabIds = detectCurrentWindowTabIds();
@@ -115,6 +120,12 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     setPersistFailedAt(persist(stateRef.current) ? null : Date.now());
   }, [persist]);
 
+  // 另一窗口可能是唯一收到文件通知的一方。先使相同路径的在途操作失效，
+  // 再接收标签，即使两份正文或冲突标志相同也不能遗漏这个信号。
+  const noteConflict = useCallback((tab: Tab) => {
+    if (tab.file.path && hasExternalConflict(tab)) onRecoveredConflict?.(tab.file.path);
+  }, [onRecoveredConflict]);
+
   const recoverWindow = useCallback((label: string, remaining?: string[]) => {
     if (windowLabel !== 'main' || !label.startsWith('tab-window-')) return;
     const raw = storedSnapshot(label);
@@ -129,6 +140,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     }
     // 防止收到关闭通知后紧接着 pagehide，把合并前的状态写回并清掉唯一副本。
     flushEditor?.();
+    incoming.forEach(noteConflict);
     flushSync(() => {
       if (snapshot.transferBackups?.length) dispatch({ type: 'holdTransferBackups', backups: snapshot.transferBackups });
       dispatch({
@@ -139,7 +151,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
     });
     recovered.current.set(label, raw);
     if (!persist(stateRef.current)) setPersistFailedAt(Date.now());
-  }, [persist, reopenLastFile, windowLabel, flushEditor]);
+  }, [persist, reopenLastFile, windowLabel, flushEditor, noteConflict]);
 
   // 异常退出没有 window:closed 事件。仅在有遗留快照时查询存活窗口，
   // 查询失败时保留快照，避免主窗口刷新时重复打开仍在编辑的标签。
@@ -236,6 +248,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
           setPersistFailedAt(Date.now());
           return false;
         }
+        noteConflict(incoming);
         flushSync(() => dispatch(action));
         return true;
       };
@@ -280,7 +293,7 @@ export function useSession(reopenLastFile = true, prepareTransfer?: (id: string)
       for (const fn of unlistens) fn();
     };
     // ISS-199:[] —— 监听器经 stateRef 读最新 state,不随每键编辑重绑。
-  }, [windowLabel, recoverWindow, prepareTransfer, transferToWindow, persist, flushEditor]);
+  }, [windowLabel, recoverWindow, prepareTransfer, transferToWindow, persist, flushEditor, noteConflict]);
 
   // ISS-164：独立窗口关窗前同步 tab 列表给 Rust，便于关闭时 emit 准确 remainingTabIds。
   const lastSyncedIds = useRef<string[]>([]);

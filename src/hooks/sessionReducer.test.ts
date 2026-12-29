@@ -187,6 +187,19 @@ describe('bootstrapSessionForWindow', () => {
     expect(tab.autoSaveGuard).toBeUndefined();
   });
 
+  it('接收冲突后，其他同路径标签首次自动保存也要核对，不影响无关标签', () => {
+    const original = makeTabFromFile(file('同名.md', '目标窗口的编辑', true));
+    const unrelated = makeTabFromFile(file('其他.md', '另一个文件', true));
+    const incoming = { ...makeTabFromFile(file('同名.md', '来自另一窗口', true)), autoSaveGuard: 'conflict' as const };
+    const state = stateWith([original, unrelated]);
+    for (const result of [
+      sessionReducer(state, { type: 'receiveTab', tab: incoming }),
+      sessionReducer(state, { type: 'windowClosed', remainingTabIds: [incoming.id], tabsById: { [incoming.id]: incoming } }),
+    ]) {
+      expect(result.tabs).toEqual([{ ...original, autoSaveGuard: 'verify' }, unrelated, incoming]);
+    }
+  });
+
   it('#202：关闭启动恢复不影响运行中的独立窗口显式接收已保存标签', () => {
     const main = makeTabFromFile(file('main.md', 'main'));
     const detached = makeTabFromFile(file('detached.md', 'detached'));
