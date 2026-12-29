@@ -124,6 +124,34 @@ describe('paginateRenderedContent', () => {
     ]);
   });
 
+  it('跨行范围不超过各自的表体，零值覆盖当前表体剩余行', () => {
+    const content = createMeasureContent(`<table>
+      <tbody data-group="a"><tr data-height="20"><td rowspan="0">A</td></tr><tr data-height="20"><td>A2</td></tr></tbody>
+      <tbody data-group="b"><tr data-height="20"><td rowspan="1024">B</td></tr></tbody>
+      <tbody data-group="c"><tr data-height="20"><td>C</td></tr></tbody>
+    </table>`);
+    const pages = document.createElement('div');
+    expect(() => paginateRenderedContent(content, pages, 50)).not.toThrow();
+    expect(pageContents(pages).map((page) => page.textContent?.trim())).toEqual(['AA2', 'BC']);
+    const sections = pageContents(pages)[1].querySelectorAll('tbody');
+    expect(Array.from(sections).map((section) => section.getAttribute('data-group'))).toEqual(['b', 'c']);
+  });
+
+  it('超高段落移到新页后只提示一次', () => {
+    const content = createMeasureContent('<p data-height="30">前文</p><p data-height="200">超高</p>');
+    const diagnostics = paginateRenderedContent(content, document.createElement('div'), 70);
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0].message).toContain('第 2 页');
+  });
+
+  it('超高表格行组移到新页后只提示一次', () => {
+    const content = createMeasureContent('<p data-height="30">前文</p><table><tbody><tr data-height="200"><td>超高</td></tr><tr data-height="20"><td>后续行</td></tr></tbody></table>');
+    const diagnostics = paginateRenderedContent(content, document.createElement('div'), 70);
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0].message).toContain('第 2 页');
+    expect(diagnostics[0].message).toContain('表格行组');
+  });
+
   it('keeps table footer rows in the paginated preview', () => {
     const measureContent = createMeasureContent(`
       <table>

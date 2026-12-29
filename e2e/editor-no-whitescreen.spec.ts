@@ -8,6 +8,7 @@ import { test, expect } from '@playwright/test';
 test.describe('Editor initialization robustness', () => {
   test('editor pane shows content after Vditor initializes (not white screen)', async ({ page }) => {
     await page.goto('/');
+    await page.locator('.recent-page-secondary').click();
 
     // 1. WysiwygEditorPane 容器必须存在
     const pane = page.locator('.wysiwyg-editor-pane');
@@ -24,13 +25,15 @@ test.describe('Editor initialization robustness', () => {
     // 4. Vditor 渲染区域（.vditor-reset）必须存在且可见
     const resetArea = page.locator('.wysiwyg-editor-pane .vditor-ir .vditor-reset');
     await expect(resetArea).toBeVisible({ timeout: 5000 });
+    await resetArea.click();
+    await page.keyboard.insertText('可编辑内容');
+    await expect(resetArea).toContainText('可编辑内容');
   });
 
   test('editor does not show error state on cold start', async ({ page }) => {
-    // 清除缓存模拟冷启动
+    // 每个用例都使用隔离的新浏览器上下文。
     await page.goto('/');
-    await page.evaluate(() => localStorage.clear());
-    await page.reload();
+    await page.locator('.recent-page-secondary').click();
 
     const errorPane = page.locator('.wysiwyg-editor-pane--error');
     await expect(errorPane).toHaveCount(0);
@@ -46,6 +49,7 @@ test.describe('Editor initialization robustness', () => {
     await page.route('**/vditor-vendor-*.js', (route) => route.abort());
 
     await page.goto('/');
+    await page.locator('.recent-page-secondary').click();
 
     // 应该显示错误状态而不是静默白屏
     const errorPane = page.locator('.wysiwyg-editor-pane--error');

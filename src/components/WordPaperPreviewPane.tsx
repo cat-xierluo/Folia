@@ -112,18 +112,6 @@ function isTableElement(element: Element): element is HTMLTableElement {
   return element.tagName === 'TABLE';
 }
 
-function tableBodyRows(table: HTMLTableElement): HTMLTableRowElement[] {
-  if (table.tBodies.length > 0) {
-    return Array.from(table.tBodies).flatMap((tbody) => Array.from(tbody.rows));
-  }
-
-  return Array.from(table.rows).filter((row) => !row.closest('thead') && !row.closest('tfoot'));
-}
-
-function tableFooterRows(table: HTMLTableElement): HTMLTableRowElement[] {
-  return table.tFoot ? Array.from(table.tFoot.rows) : [];
-}
-
 function cssColor(color?: string): string | undefined {
   if (!color) return undefined;
   return color.startsWith('#') ? color : `#${color}`;
@@ -285,9 +273,8 @@ function groupTableRowsByRowspan(rows: HTMLTableRowElement[]): HTMLTableRowEleme
 
     for (let cursor = index; cursor <= groupEnd; cursor += 1) {
       Array.from(rows[cursor].cells).forEach((cell) => {
-        if (cell.rowSpan > 1) {
-          groupEnd = Math.max(groupEnd, cursor + cell.rowSpan - 1);
-        }
+        const end = cell.rowSpan === 0 ? rows.length - 1 : Math.min(rows.length - 1, cursor + cell.rowSpan - 1);
+        groupEnd = Math.max(groupEnd, end);
       });
     }
 
@@ -299,28 +286,19 @@ function groupTableRowsByRowspan(rows: HTMLTableRowElement[]): HTMLTableRowEleme
 }
 
 function tablePaginatedRowGroups(table: HTMLTableElement): HTMLTableRowElement[][] {
-  return [
-    ...groupTableRowsByRowspan(tableBodyRows(table)),
-    ...groupTableRowsByRowspan(tableFooterRows(table)),
-  ];
+  const sections = Array.from(table.children).filter((child) => child.tagName === 'TBODY' || child.tagName === 'TFOOT');
+  if (sections.length > 0) {
+    return sections.flatMap((section) => groupTableRowsByRowspan(Array.from((section as HTMLTableSectionElement).rows)));
+  }
+  return groupTableRowsByRowspan(Array.from(table.rows).filter((row) => row.parentElement === table));
 }
 
-function cloneTableShell(table: HTMLTableElement): { table: HTMLTableElement; body: HTMLTableSectionElement } {
+function cloneTableShell(table: HTMLTableElement): HTMLTableElement {
   const clone = table.cloneNode(false) as HTMLTableElement;
-
   Array.from(table.children).forEach((child) => {
-    if (child.tagName === 'COLGROUP' || child.tagName === 'THEAD') {
-      clone.append(child.cloneNode(true));
-    }
+    if (child.tagName === 'COLGROUP' || child.tagName === 'THEAD') clone.append(child.cloneNode(true));
   });
-
-  const sourceBody = table.tBodies[0];
-  const body = sourceBody
-    ? (sourceBody.cloneNode(false) as HTMLTableSectionElement)
-    : document.createElement('tbody');
-  clone.append(body);
-
-  return { table: clone, body };
+  return clone;
 }
 
 // Exported for deterministic unit tests without rendering Vditor.
@@ -396,8 +374,8 @@ export function paginateRenderedContent(
         clone.parentNode?.removeChild(clone);
         moveToNextPage();
         currentPage.append(clone);
-      } else {
-        // ISS-182：当前页只有这一个块且仍超高——无法再分页，会被截断。
+      }
+      if (currentPage.scrollHeight > contentHeight) {
         diagnostics.push({
           code: 'content-overflow-truncated',
           message: `第 ${pageNumber} 页的「${describeNode(child)}」超过一页可用高度，预览仅显示顶部部分；导出的 Word 会完整保留。`,
@@ -414,52 +392,55 @@ export function paginateRenderedContent(
     }
 
     let fragmentTable: HTMLTableElement | null = null;
-    let fragmentBody: HTMLTableSectionElement | null = null;
+    let fragmentSection: HTMLTableSectionElement | null = null;
+    let sourceSection: Element | null = null;
 
-    const ensureFragment = () => {
-      if (fragmentTable && fragmentBody) return;
-
-      const fragment = cloneTableShell(table);
-      fragmentTable = fragment.table;
-      fragmentBody = fragment.body;
-      currentPage.append(fragmentTable);
+    const ensureFragment = (group: HTMLTableRowElement[]) => {
+      if (!fragmentTable) {
+        fragmentTable = cloneTableShell(table);
+        currentPage.append(fragmentTable);
+      }
+      const parent = group[0].parentElement;
+      if (!fragmentSection || sourceSection !== parent) {
+        fragmentSection = parent && /^(TBODY|TFOOT)$/.test(parent.tagName)
+          ? parent.cloneNode(false) as HTMLTableSectionElement
+          : document.createElement('tbody');
+        fragmentTable.append(fragmentSection);
+        sourceSection = parent;
+      }
+      return { table: fragmentTable, section: fragmentSection };
     };
 
     rowGroups.forEach((group) => {
-      ensureFragment();
-      const activeTable = fragmentTable;
-      const activeBody = fragmentBody;
-      if (!activeTable || !activeBody) return;
-
+      const active = ensureFragment(group);
       const clonedRows = group.map((row) => row.cloneNode(true) as HTMLTableRowElement);
-      clonedRows.forEach((row) => activeBody.append(row));
-
+      clonedRows.forEach((row) => active.section.append(row));
       if (currentPage.scrollHeight <= contentHeight) return;
 
       clonedRows.forEach((row) => row.remove());
-      const hasRowsBeforeGroup = activeBody.rows.length > 0;
-      const hasOtherContentOnPage = Array.from(currentPage.children).some((child) => child !== activeTable);
+      const hasRowsBeforeGroup = Array.from(active.table.children).some((child) =>
+        (child.tagName === 'TBODY' || child.tagName === 'TFOOT') && (child as HTMLTableSectionElement).rows.length > 0);
+      const hasOtherContentOnPage = Array.from(currentPage.children).some((child) => child !== active.table);
 
-      if (!hasRowsBeforeGroup && !hasOtherContentOnPage) {
-        // ISS-182：该行组单独一页仍超高——无法再分页，会被截断。
-        clonedRows.forEach((row) => activeBody.append(row));
+      if (hasRowsBeforeGroup || hasOtherContentOnPage) {
+        if (active.section.rows.length === 0) active.section.remove();
+        if (!hasRowsBeforeGroup) active.table.remove();
+        moveToNextPage();
+        fragmentTable = null;
+        fragmentSection = null;
+        sourceSection = null;
+        const next = ensureFragment(group);
+        clonedRows.forEach((row) => next.section.append(row));
+      } else {
+        clonedRows.forEach((row) => active.section.append(row));
+      }
+
+      if (currentPage.scrollHeight > contentHeight) {
         diagnostics.push({
           code: 'content-overflow-truncated',
           message: `第 ${pageNumber} 页的表格行组超过一页可用高度，预览仅显示顶部部分；导出的 Word 会完整保留。`,
         });
-        return;
       }
-
-      if (!hasRowsBeforeGroup) {
-        activeTable.remove();
-      }
-
-      moveToNextPage();
-      const nextFragment = cloneTableShell(table);
-      fragmentTable = nextFragment.table;
-      fragmentBody = nextFragment.body;
-      currentPage.append(fragmentTable);
-      clonedRows.forEach((row) => fragmentBody?.append(row));
     });
   };
 

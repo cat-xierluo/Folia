@@ -464,6 +464,8 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
 
   it('#227: 自动保存已开始准备时检测到外部修改，不写回磁盘', async () => {
     const path = '/Users/demo/conflict.md';
+    const { saveFile } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
+    fileServiceMock.saveFile.mockImplementationOnce(saveFile);
     localStorage.setItem('folia-settings', JSON.stringify({ autoSave: true }));
     activateTab(path, true, '未保存草稿');
     let finishPreparation: (result: { replacements: []; failures: [] }) => void = () => {};
@@ -487,7 +489,8 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
       await flushPromises();
     });
     expect(host.textContent).toContain('文件已在外部修改');
-    expect(fileServiceMock.saveFile).not.toHaveBeenCalled();
+    expect(fileServiceMock.saveFile).toHaveBeenCalledTimes(1);
+    expect(tauriCoreMock.invoke).not.toHaveBeenCalledWith('write_opened_document', expect.anything());
     expect(sessionState.tabs[0].file.content).toBe('未保存草稿');
   });
 
@@ -969,17 +972,20 @@ describe('AppLayout ISS-221 pathInvalid 期间 autosave 抑制', () => {
 // ISS-210:autosave 直接 saveFile(file),content 里若有 blob: 引用,
 // 未走 persistPendingImageAssets 落盘流程就以死链 content 写盘——
 // 手动保存前磁盘上的相对路径永远补不上,重启后图片丢失。
-// 修法:autosave tick 内先 persist(快路径空操作),再 saveFile。
+// 验证实际保存流程在写正文前完成图片落盘和替换。
 describe('AppLayout ISS-210 autosave 接入图片落盘', () => {
   let host: HTMLDivElement;
 
   beforeEach(() => {
     vi.useFakeTimers();
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    tauriCoreMock.invoke.mockResolvedValue([]);
     localStorage.setItem('folia-settings', JSON.stringify({ autoSave: true }));
     host = document.createElement('div');
     document.body.append(host);
   });
   afterEach(() => {
+    delete (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     vi.useRealTimers();
     vi.clearAllMocks();
     localStorage.removeItem('folia-settings');
@@ -1006,14 +1012,11 @@ describe('AppLayout ISS-210 autosave 接入图片落盘', () => {
     sessionState.updateCount = 0;
   }
 
-  it('autosave tick 先调 persistPendingImageAssets,替换结果进入 saveFile(变异验证:删 persist 步骤必红)', async () => {
+  it('自动保存先落盘图片，只把替换后的相对路径交给写文件命令', async () => {
     activateDirtyTab('/Users/demo/纪要.md', '![img](blob:pending-1)');
     fileServiceMock.saveFile.mockClear();
-    fileServiceMock.saveFile.mockImplementation(async (file: { path: string; content: string }) => ({
-      ...file,
-      dirty: false,
-      lastSavedContent: file.content,
-    }));
+    const { saveFile } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
+    fileServiceMock.saveFile.mockImplementationOnce(saveFile);
     // persist 返回一条替换:blob:pending-1 → ./纪要.assets/pending-1.png
     persistMock.persistPendingImageAssets.mockResolvedValue({
       replacements: [{ objectUrl: 'blob:pending-1', relativePath: './纪要.assets/pending-1.png' }],
@@ -1038,11 +1041,10 @@ describe('AppLayout ISS-210 autosave 接入图片落盘', () => {
       '/Users/demo/纪要.md',
       '![img](blob:pending-1)',
     );
-    // 锚点 2:saveFile 收到的是替换后的 content(绕过 replaceBlob 的变异 → 此断言红)
-    expect(fileServiceMock.saveFile).toHaveBeenCalledTimes(1);
-    const saved = fileServiceMock.saveFile.mock.calls[0][0] as { path: string; content: string };
-    expect(saved.content).toBe('![img](./纪要.assets/pending-1.png)');
-    expect(saved.path).toBe('/Users/demo/纪要.md');
+    const writes = tauriCoreMock.invoke.mock.calls.filter(([cmd]) => cmd === 'write_opened_document');
+    expect(writes).toEqual([['write_opened_document', {
+      path: '/Users/demo/纪要.md', content: '![img](./纪要.assets/pending-1.png)',
+    }]]);
 
     await act(async () => {
       root?.unmount();

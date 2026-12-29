@@ -1,5 +1,7 @@
 export interface OpenedFile {
   path: string;
+  /** 未命名恢复副本的原资源位置。仅用于解析相对引用，严禁作为写入路径。 */
+  resourceBasePath?: string;
   name: string;
   content: string;
   dirty: boolean;

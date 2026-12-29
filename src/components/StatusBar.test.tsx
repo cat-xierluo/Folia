@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StatusBar } from './StatusBar';
 import { formatDisplayPath } from './statusPathFormat';
+import { updateSettings } from '../services/settingsService';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -232,7 +233,7 @@ describe('StatusBar', () => {
   });
 
   it('长路径折叠中段显示，保留首尾（ISS-90）', () => {
-    const longPath = '/Users/maoking/Library/Application Support/maoscripts/folia/notes/2026-08-04.md';
+    const longPath = '/Users/example/Library/Application Support/maoscripts/folia/notes/2026-08-04.md';
     render({ filePath: longPath });
 
     const path = host.querySelector<HTMLSpanElement>('.status-path');
@@ -241,18 +242,18 @@ describe('StatusBar', () => {
     expect(shown.length).toBeLessThan(longPath.length);
     expect(shown).toContain('…');
     // 首段（根目录 / 用户名）与尾段（文件名）保留，识别性不丢。
-    expect(shown.startsWith('/Users/maoking')).toBe(true);
+    expect(shown.startsWith('/Users/example')).toBe(true);
     expect(shown.endsWith('notes/2026-08-04.md')).toBe(true);
   });
 
   it('长路径的 title 仍展示完整路径（ISS-90）', () => {
-    const longPath = '/Users/maoking/Library/Application Support/maoscripts/folia/notes/2026-08-04.md';
+    const longPath = '/Users/example/Library/Application Support/maoscripts/folia/notes/2026-08-04.md';
     render({ filePath: longPath });
     expect(host.querySelector('.status-path')?.getAttribute('title')).toContain(longPath);
   });
 
   it('长路径被折叠后，复制写入的仍是完整路径（ISS-90）', async () => {
-    const longPath = '/Users/maoking/Library/Application Support/maoscripts/folia/notes/2026-08-04.md';
+    const longPath = '/Users/example/Library/Application Support/maoscripts/folia/notes/2026-08-04.md';
     render({ filePath: longPath });
 
     const btn = host.querySelector<HTMLButtonElement>('.status-copy-button');
@@ -270,8 +271,8 @@ describe('StatusBar', () => {
     });
 
     it('POSIX 长路径折叠中段并保留前导斜杠', () => {
-      const shown = formatDisplayPath('/Users/maoking/Library/Application Support/maoscripts/folia/notes/a.md');
-      expect(shown).toBe('/Users/maoking/…/notes/a.md');
+      const shown = formatDisplayPath('/Users/example/Library/Application Support/maoscripts/folia/notes/a.md');
+      expect(shown).toBe('/Users/example/…/notes/a.md');
     });
 
     it('Windows 长路径按反斜杠折叠', () => {
@@ -290,6 +291,29 @@ describe('StatusBar', () => {
       expect(shown.endsWith('…')).toBe(true);
       expect(shown.length).toBeLessThanOrEqual(48);
     });
+  });
+
+  it('切换路径样式后即时显示并始终复制完整路径', async () => {
+    const original = 'C:\\Users\\demo\\cases\\report.md';
+    render({ filePath: original });
+    for (const [style, expected] of [['basename', 'report.md'], ['full', original]] as const) {
+      act(() => { updateSettings({ statusBarPathStyle: style }); });
+      const path = host.querySelector<HTMLSpanElement>('.status-path')!;
+      expect(path.textContent).toBe(expected);
+      expect(path.title).toContain(original);
+      await act(async () => { path.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); await flushPromises(); });
+      expect(writeTextMock).toHaveBeenLastCalledWith(original);
+    }
+  });
+
+  it('路径格式支持完整路径、文件名及超长目录下的文件名', () => {
+    const path = `/Users/demo/${'directory'.repeat(8)}/report.md`;
+    expect(formatDisplayPath(path, undefined, 'full')).toBe(path);
+    expect(formatDisplayPath('C:\\a/b\\report.md', undefined, 'basename')).toBe('report.md');
+    const shown = formatDisplayPath(path);
+    expect(shown.length).toBeLessThanOrEqual(48);
+    expect(shown.endsWith('report.md')).toBe(true);
+    expect(formatDisplayPath('x'.repeat(80), undefined, 'full')).toBe('x'.repeat(80));
   });
 
   // ===== ISS-91：pathInvalid 时复制入口与右键菜单保持一致 =====

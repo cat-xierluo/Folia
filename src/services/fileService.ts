@@ -1,4 +1,5 @@
 import { diagnosticLog, bindDiagnosticRequest } from './diagnosticLog';
+import { translate } from './i18n';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { readTextFile, readFile, writeTextFile } from '@tauri-apps/plugin-fs';
 import type { OpenedFile } from '../types/document';
@@ -69,9 +70,8 @@ function describeError(error: unknown): string {
 async function notifyOversizedFileIfApplicable(error: unknown, name: string): Promise<void> {
   if (!isTauriRuntime()) return;
   if (!OVERSIZED_FILE_PATTERN.test(describeError(error))) return;
-  const [{ getSettings }, { translate }, { message }] = await Promise.all([
+  const [{ getSettings }, { message }] = await Promise.all([
     import('./settingsService'),
-    import('./i18n'),
     import('@tauri-apps/plugin-dialog'),
   ]);
   await message(translate(getSettings().locale, 'openFileTooLargeMessage'), {
@@ -86,9 +86,8 @@ async function notifyOversizedFileIfApplicable(error: unknown, name: string): Pr
 async function notifyDeniedPathIfApplicable(error: unknown, name: string): Promise<void> {
   if (!isTauriRuntime()) return;
   if (!DENIED_PATH_PATTERN.test(describeError(error))) return;
-  const [{ getSettings }, { translate }, { message }] = await Promise.all([
+  const [{ getSettings }, { message }] = await Promise.all([
     import('./settingsService'),
-    import('./i18n'),
     import('@tauri-apps/plugin-dialog'),
   ]);
   await message(translate(getSettings().locale, 'openFileDeniedPathMessage'), {
@@ -180,8 +179,14 @@ async function readPath(path: string, encoding: DefaultEncoding): Promise<Opened
   }
 }
 
-export async function saveFile(file: OpenedFile): Promise<OpenedFile> {
-  return traceSave(file, () => saveExistingFile(file));
+// 先选定最终路径，才能把内存图片写到对应目录。取消选择时不调用准备函数。
+type PrepareContent = (path: string, source: string) => Promise<string | null>;
+
+// 同一窗口内，同一路径的准备与写入不能倒序完成。独立文档无需相互等待。
+const pendingWrites = new Map<string, Promise<void>>();
+
+export async function saveFile(file: OpenedFile, prepare?: PrepareContent): Promise<OpenedFile> {
+  return traceSave(file, () => file.path ? writeDocument(file, file.path, prepare) : saveFileAsImpl(file, prepare));
 }
 
 async function traceSave(original: OpenedFile, save: () => Promise<OpenedFile>): Promise<OpenedFile> {
@@ -202,30 +207,50 @@ async function traceSave(original: OpenedFile, save: () => Promise<OpenedFile>):
   }
 }
 
-async function saveExistingFile(file: OpenedFile): Promise<OpenedFile> {
-  if (!file.path) return saveFileAsImpl(file);
-
+async function writeDocument(file: OpenedFile, path: string, prepare?: PrepareContent): Promise<OpenedFile> {
+  const previous = pendingWrites.get(path) ?? Promise.resolve();
+  const result = previous.then(() => commitDocument(file, path, prepare));
+  // 队尾只表示本次已结束。原错误交回该次保存者，不能让后续重试一起失败。
+  const tail = result.then(() => {}, () => {});
+  pendingWrites.set(path, tail);
   try {
+    return await result;
+  } finally {
+    if (pendingWrites.get(path) === tail) pendingWrites.delete(path);
+  }
+}
+
+async function commitDocument(file: OpenedFile, path: string, prepare?: PrepareContent): Promise<OpenedFile> {
+  const name = fileNameFromPath(path);
+  try {
+    // 先换算历史相对链接，再落盘新插入的图片。后者已经使用目标目录，不能再次换算。
+    let source = file.content;
+    if (!file.path && file.resourceBasePath) {
+      const { rebaseDocumentResources } = await import('./rebaseDocumentResources');
+      source = await rebaseDocumentResources(source, file.resourceBasePath, path, file.fileType);
+    }
+    const content = prepare ? await prepare(path, source) : source;
+    if (content === null) return file;
     if (isTauriRuntime()) {
       const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('write_opened_document', { path: file.path, content: file.content });
+      await invoke('write_opened_document', { path, content });
     } else {
-      await writeTextFile(file.path, file.content);
+      await writeTextFile(path, content);
     }
+    const saved = { ...file, path, name, content, dirty: false, lastSavedContent: content };
+    delete saved.resourceBasePath;
+    return saved;
   } catch (error) {
-    // ISS-172：写文件命中敏感路径黑名单时弹原生提示。dirty 状态保持不变，
-    // 让用户能立即重新选路径保存。
-    await notifyDeniedPathIfApplicable(error, file.name);
+    await notifyDeniedPathIfApplicable(error, name);
     throw error;
   }
-  return { ...file, dirty: false, lastSavedContent: file.content };
 }
 
-export async function saveFileAs(file: OpenedFile): Promise<OpenedFile> {
-  return traceSave(file, () => saveFileAsImpl(file));
+export async function saveFileAs(file: OpenedFile, prepare?: PrepareContent): Promise<OpenedFile> {
+  return traceSave(file, () => saveFileAsImpl(file, prepare));
 }
 
-async function saveFileAsImpl(file: OpenedFile): Promise<OpenedFile> {
+async function saveFileAsImpl(file: OpenedFile, prepare?: PrepareContent): Promise<OpenedFile> {
   const path = await save({
     defaultPath: file.name || 'untitled.md',
     filters: [
@@ -233,18 +258,5 @@ async function saveFileAsImpl(file: OpenedFile): Promise<OpenedFile> {
       { name: 'HTML', extensions: ['html', 'htm'] },
     ],
   });
-
-  if (!path) return file;
-
-  // ISS-201：写入走受控 Rust 命令（md/html 白名单 + denied-root 黑名单），
-  // 与 saveFile 的 Tauri 分支同语义；非 Tauri（浏览器）保留 fs 插件兜底。
-  if (isTauriRuntime()) {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('write_opened_document', { path, content: file.content });
-  } else {
-    await writeTextFile(path, file.content);
-  }
-  const name = fileNameFromPath(path);
-
-  return { ...file, path, name, dirty: false, lastSavedContent: file.content };
+  return path ? writeDocument(file, path, prepare) : file;
 }

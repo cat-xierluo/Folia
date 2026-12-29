@@ -41,15 +41,27 @@ export function replaceBlobUrlsWithRelativePaths(
   let result = content;
   for (const { objectUrl, relativePath } of replacements) {
     if (!objectUrl) continue;
-    result = result.split(objectUrl).join(relativePath);
+    result = result
+      .split(`（待落盘）](${objectUrl})`).join(`](${relativePath})`)
+      .split(objectUrl).join(relativePath);
   }
   return result;
+}
+
+/** 磁盘路径保持原样，仅对 Markdown 目标中会改变解析结果的字符编码。 */
+export function managedImageUrl(docBaseName: string, fileName: string): string {
+  const base = docBaseName.replace(/[\s%#?()<>]/gu, (char) => {
+    if (char === '(') return '%28';
+    if (char === ')') return '%29';
+    return encodeURIComponent(char);
+  });
+  return `./${base}.assets/${fileName}`;
 }
 
 export interface PersistResult {
   /** 落盘后 content 中 blob: 被替换成的相对路径。 */
   replacements: Array<{ objectUrl: string; relativePath: string }>;
-  /** 落盘失败的资源（hash + 错误信息），不阻断整体保存。 */
+  /** 落盘失败的资源。调用方必须保留未保存状态，不写入含临时地址的正文。 */
   failures: Array<{ hash: string; fileName: string; error: string }>;
 }
 
@@ -62,7 +74,7 @@ export interface PersistResult {
  * 资产已被判为已持久化、blob: 死链且字节从未写入正确位置（数据丢失）。
  * 因此：
  * - 只处理 `content` 中实际引用的资产（objectUrl 出现在正文里）；
- * - 已对同一文档路径写过盘的资产跳过（`persistedInto`）；
+ * - 已对同一文档路径写过盘的资产跳过（`savedNames`）；
  * - 共享 hash 的资产对另一文档首次保存时仍会再写该文档自己的 `.assets/`。
  *
  * - 非 Tauri 环境（vitest jsdom / 浏览器预览）直接返回空结果，不报错。
@@ -83,46 +95,27 @@ export async function persistPendingImageAssets(
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
     return { replacements: [], failures: [] };
   }
-  // 锚定当前文档内容：只处理正文中引用且尚未为本文档写盘的资产。pending 与
-  // persisted 两态都可能命中（共享 hash 的资产曾被另一文档先写盘）。
   const docBaseName = deriveDocBaseName(documentPath);
-  const referenced = store
-    .list()
-    .filter((asset) => {
-      if (!asset.objectUrl || (asset.persistedInto ?? []).includes(documentPath)) {
-        return false;
-      }
-      // 常规锚点：正文仍以 blob: URL 引用（首插未保存）。
-      if (content.includes(asset.objectUrl)) return true;
-      // ISS-211 review MAJOR-1：重插已 persisted 的资产时，insertForMarkdown
-      // 直接产出相对路径（无 blob: 锚点）。若该相对路径出现在正文里，说明
-      // 这些字节对本文档而言从未真正写盘（或被删除后重插），必须补写，
-      // 否则 Markdown 指向一个不存在的文件（隐性死链）。
-      if (asset.state === 'persisted') {
-        const relativePath = `./${docBaseName}.assets/${asset.fileName}`;
-        return content.includes(relativePath);
-      }
-      return false;
-    });
-  if (referenced.length === 0) {
-    return { replacements: [], failures: [] };
-  }
+  const replacements: PersistResult['replacements'] = [];
+  const failures: PersistResult['failures'] = [];
+  if (!content.includes('blob:')) return { replacements, failures };
 
-  const replacements: Array<{ objectUrl: string; relativePath: string }> = [];
-  const failures: Array<{ hash: string; fileName: string; error: string }> = [];
-
-  const { invoke } = await import('@tauri-apps/api/core');
-  for (const asset of referenced) {
-    const assetRelativePath = `${docBaseName}.assets/${asset.fileName}`;
-    const relativeMarkdownPath = `./${assetRelativePath}`;
+  for (const asset of store.list()) {
+    if (!asset.objectUrl || !content.includes(asset.objectUrl)) continue;
     try {
-      await invoke('write_managed_asset', {
-        documentPath,
-        assetRelativePath,
-        bytes: Array.from(asset.bytes),
-      });
-      store.markPersisted(asset.hash, documentPath);
-      replacements.push({ objectUrl: asset.objectUrl, relativePath: relativeMarkdownPath });
+      // 图片已写入但正文写入失败或被后续编辑取消时，只补链接替换。
+      let fileName = asset.savedNames?.get(documentPath);
+      if (!fileName) {
+        const { invoke } = await import('@tauri-apps/api/core');
+        fileName = await invoke<string>('write_managed_asset', {
+          documentPath,
+          assetRelativePath: `${docBaseName}.assets/${asset.fileName}`,
+          bytes: Array.from(asset.bytes),
+        });
+        if (!fileName) throw new Error('未返回写入的图片名');
+        store.markPersisted(asset.hash, documentPath, fileName);
+      }
+      replacements.push({ objectUrl: asset.objectUrl, relativePath: managedImageUrl(docBaseName, fileName) });
     } catch (error) {
       failures.push({
         hash: asset.hash,

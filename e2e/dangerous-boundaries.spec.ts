@@ -141,6 +141,17 @@ test.describe('illegal-mermaid 边界策略', () => {
       return session.tabs?.[0]?.file?.lastSavedContent ?? null;
     });
     expect(lastSavedContent).toBe(md);
+    await expect(page.locator('[data-dirty]')).toHaveCount(0);
+    // 渲染失败不应把报错 SVG 或错误摘要写回可编辑源。
+    await page.locator('.vditor-ir .vditor-reset > p').last().click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('复核完成');
+    await page.getByRole('button', { name: '源码模式' }).click();
+    const source = page.locator('.cm-content');
+    await expect(source).toContainText('graph TD');
+    await expect(source).toContainText('A[开始 -->');
+    await expect(source).toContainText('复核完成');
+    await expect(source).not.toContainText('Syntax error in text');
   });
 });
 

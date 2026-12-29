@@ -2,6 +2,9 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// 在交互计时前加载真实编辑器，保留打开文件、切换模式和渲染的完整断言。
+import '../components/EditorPane';
+import '../components/WysiwygEditorPane';
 import { AppLayout } from './AppLayout';
 import type { UpdateCheckResult } from '../services/updateService';
 
@@ -154,6 +157,7 @@ describe('AppLayout system open source editing', () => {
 
     const sourceContent = host.querySelector('.cm-content');
 
+    expect(tauriEventMock.listen).toHaveBeenCalledWith('request:confirm-close', expect.any(Function));
     expect(sourceContent?.textContent).toContain('<!doctype html>');
     expect(sourceContent?.textContent).toContain('<h1 align="right">材料清单</h1>');
     expect(sourceContent?.textContent).toContain('white-space: pre-wrap');

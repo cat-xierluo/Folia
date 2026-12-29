@@ -45,6 +45,26 @@ describe('parseHtmlTableModel', () => {
     expect(model.grid[0][2]).toMatchObject({ origin: false, cell: evidenceHeader });
   });
 
+  it('按浏览器表格实际列跨度构造网格，异常值不额外分配列', () => {
+    const model = parseHtmlTableModel('<table><tr><td colspan="2000">合计</td></tr></table>');
+    expect(model.colCount).toBe(1000);
+    expect(model.grid[0]).toHaveLength(1000);
+  });
+
+  it('将零值和过大的行跨度限制在所属行组内，区分多个表体', () => {
+    const model = parseHtmlTableModel(`<table>
+      <thead><tr><th rowspan="125">H</th></tr></thead>
+      <tbody><tr><td rowspan="0">A</td><td>1</td></tr><tr><td>2</td></tr></tbody>
+      <tbody><tr><td rowspan="1024">B</td></tr></tbody>
+      <tfoot><tr><td>F</td></tr></tfoot>
+    </table>`);
+    expect(model.rows.map((row) => row.cells[0].rowSpan)).toEqual([1, 2, 1, 1, 1]);
+    expect(model.rows.map((row) => row.cells[0].colIndex)).toEqual([0, 0, 1, 0, 0]);
+    expect(model.grid).toHaveLength(5);
+    expect(model.grid[2][0]?.cell.text).toBe('A');
+    expect(model.grid[3][0]?.cell.text).toBe('B');
+  });
+
   it('preserves nested cell HTML, plain text, attrs, and empty cells', () => {
     const model = parseHtmlTableModel(`
       <table data-kind="evidence">

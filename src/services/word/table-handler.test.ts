@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { Document, Packer } from 'docx';
+import JSZip from 'jszip';
 import { DEFAULT_PRESET_ID, getPreset } from './config';
 import {
   createHtmlTable,
@@ -66,6 +68,25 @@ describe('isMarkdownTableRow / isMarkdownSeparator (ISS-77)', () => {
 });
 
 describe('createHtmlTable', () => {
+  it('导出的 DOCX 只在同一行组内纵向合并', async () => {
+    const table = createHtmlTable(`<table>
+      <tbody><tr><td rowspan="0">A</td><td>A1</td></tr><tr><td>A2</td></tr></tbody>
+      <tbody><tr><td rowspan="128">B</td><td>B1</td></tr></tbody>
+      <tfoot><tr><td>F</td><td>F1</td></tr></tfoot>
+    </table>`, getPreset(DEFAULT_PRESET_ID));
+    const bytes = await Packer.toBuffer(new Document({ sections: [{ children: [table] }] }));
+    const zip = await JSZip.loadAsync(bytes);
+    const xml = await zip.file('word/document.xml')!.async('string');
+    const ns = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    const rows = Array.from(doc.getElementsByTagNameNS(ns, 'tr'));
+    expect(rows).toHaveLength(4);
+    const merges = rows.map((row) => Array.from(row.getElementsByTagNameNS(ns, 'vMerge'))
+      .map((node) => node.getAttributeNS(ns, 'val')));
+    expect(rows.map((row) => row.textContent)).toEqual(['AA1', 'A2', 'BB1', 'FF1']);
+    expect(merges).toEqual([['restart'], ['continue'], [], []]);
+  });
+
   it('does not add real cells for columns covered by rowspan', () => {
     const table = createHtmlTable(`
       <table>

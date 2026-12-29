@@ -1,24 +1,24 @@
 // @ts-check
 /**
- * DEC-119 / ISS-179 Phase 3 受管图片资源服务（前端骨架）。
+ * DEC-119 / ISS-179 Phase 3 受管图片资源服务。
  *
  * 用户确认的产品决策（DEC-119 §六）：
  * - 图片选择 / 粘贴 / 拖入时，默认复制到 Markdown 同目录的
  *   `文档名.assets/` 目录，Markdown 中写相对路径
  * - 同内容 hash 去重，冲突安全改名
  * - 未保存文档保留 pending asset + object URL；首次保存 / 另存为时
- *   原子落盘，失败时不丢 pending 数据、不留半成品 Markdown
+ *   先写图片，全部成功后写入 Markdown，失败时保留内存数据供重试
  * - 现有相对 / HTTPS 外链不自动迁移
  *
- * 本文件是 Phase 3 前端骨架：定义 ImageAsset 接口、pending 内存管理、
- * 占位 API；落盘到 Tauri fs 的实现由 Phase 3 后段（Rust asset scope
- * 收口）补全。当前 vitest 可对纯计算函数（hash / 命名）跑单测。
+ * 内存中按内容去重，每个文档分别记录实际文件名。落盘见 imageAssetPersistenceService。
  *
  * 安全边界（与 DEC-119 §六一致）：
  * - 不引入图床、后台上传、远程下载、自动迁移旧文档
  * - 文件名清洗：保留可读前缀，去除危险字符（路径分隔符、控制符）
  * - 同目录已有 `foo.png` 时自动改为 `foo-1.png` / `foo-2.png`
  */
+
+import { managedImageUrl } from './imageAssetPersistenceService';
 
 const PATH_SEPARATOR_REGEX = /[\\/]/;
 const UNSAFE_FILENAME_REGEX = /[^a-zA-Z0-9._-]/g;
@@ -40,12 +40,8 @@ export interface ImageAsset {
   /** Bytes; for pending assets we still hold them to flush later. */
   bytes: Uint8Array;
   mime: string;
-  /**
-   * 字节已落盘的文档绝对路径列表（ISS-196）。共享 hash 的资产写入 A 文档的
-   * `<A>.assets/` 后，B 文档首次保存仍需写自己的 `<B>.assets/`；
-   * 以此列表判断「对当前文档是否已写盘」，避免重复写也不漏写。
-   */
-  persistedInto?: string[];
+  /** 按文档绝对路径记录后端实际分配的文件名。不同文档可能分别发生重名。 */
+  savedNames?: ReadonlyMap<string, string>;
 }
 
 export interface AssetInsertResult {
@@ -172,39 +168,12 @@ export class ImageAssetStore {
    * the temporary object URL. objectUrl 保留（见 ImageAsset.objectUrl 注释）：
    * 其它文档可能仍以该 blob: 为引用锚点，其保存流程需要完成自己的落盘与替换。
    */
-  markPersisted(hash: string, documentPath?: string): void {
+  markPersisted(hash: string, documentPath?: string, fileName?: string): void {
     const asset = this.assets.get(hash);
     if (!asset) return;
-    const persistedInto = documentPath
-      ? Array.from(new Set([...(asset.persistedInto ?? []), documentPath]))
-      : asset.persistedInto;
-    this.assets.set(hash, {
-      ...asset,
-      state: 'persisted',
-      persistedInto,
-    });
-  }
-
-  /**
-   * 测试钩子（ISS-211 review MAJOR-1）：清空资产的 persistedInto 记录，
-   * 模拟「磁盘文件被外部删除后字节需重新写盘」的状态。生产代码不调用。
-   */
-  /**
-   * 仅供自动化测试注入「本路径尚未写盘」状态（例如模拟「磁盘文件被用户
-   * 删除后重插」场景）。生产 bundle 经 rollup `drop: ['console']` 之外的
-   * 死代码消除无法剥离类方法，故方法体本身在生产下同样可达——依赖调用方
-   * 纪律：任何非测试代码调用它都会破坏 persistedInto 的正确性。
-   * ISS-211 review MINOR-2。
-   */
-  __forgetPersistedForTests(hash: string): void {
-    // 生产构建(method 不可被 tree-shake)直接熔断:越界调用立刻抛错,
-    // 而不是静默破坏 persistedInto 正确性。ISS-211 review MINOR-2。
-    if (import.meta.env.MODE !== 'test') {
-      throw new Error('__forgetPersistedForTests is test-only');
-    }
-    const asset = this.assets.get(hash);
-    if (!asset) return;
-    this.assets.set(hash, { ...asset, persistedInto: [] });
+    const savedNames = new Map(asset.savedNames);
+    if (documentPath) savedNames.set(documentPath, fileName ?? asset.fileName);
+    this.assets.set(hash, { ...asset, state: 'persisted', savedNames });
   }
 
   /**
@@ -213,10 +182,10 @@ export class ImageAssetStore {
    * emits the object URL with a clearly-labeled placeholder so users
    * know it has not been written to disk yet.
    */
-  insertForMarkdown(asset: ImageAsset, docBaseName: string, alt: string): AssetInsertResult {
+  insertForMarkdown(asset: ImageAsset, docBaseName: string, alt: string, fileName = asset.fileName): AssetInsertResult {
     const safeAlt = alt || asset.fileName;
-    if (asset.state === 'persisted') {
-      const markdown = `![${safeAlt}](./${docBaseName}.assets/${asset.fileName})`;
+    if (asset.state === 'persisted' && docBaseName) {
+      const markdown = `![${safeAlt}](${managedImageUrl(docBaseName, fileName)})`;
       return { markdown, asset };
     }
     // Pending: emit object URL inline (works in editor) but mark the alt

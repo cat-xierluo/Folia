@@ -49,7 +49,12 @@ const smilPurifier = DOMPurify();
 smilPurifier.addHook('uponSanitizeElement', (node) => {
   if (node.nodeType !== 1) return;
   const element = node as Element;
-  if (SMIL_TAG_NAMES.has(element.localName.toLowerCase()) && !isSafeSmilAnimation(element)) {
+  const tag = element.localName.toLowerCase();
+  if (tag === 'mpath') {
+    // 运动路径可引用同一 SVG 内的路径（含中文 ID）。两种 href 并存也必须全部指向本地。
+    const refs = Array.from(element.attributes).filter((attr) => attr.localName.toLowerCase() === 'href');
+    if (!refs.length || refs.some((attr) => !/^#[^#\s]+$/u.test(attr.value.trim()))) element.remove();
+  } else if (SMIL_TAG_NAMES.has(tag) && !isSafeSmilAnimation(element)) {
     element.remove();
   }
 });

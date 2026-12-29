@@ -84,6 +84,17 @@ describe('AppearanceSection ISS-191 Wave 2-B', () => {
     host.remove();
   });
 
+  it('状态栏路径选择可访问并持久化三个选项', async () => {
+    act(() => { updateSettings({ statusBarPathStyle: 'middle' }); root.render(<AppearanceSection />); });
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="状态栏路径"]')!;
+    expect(select.value).toBe('middle');
+    for (const style of ['basename', 'full', 'middle']) {
+      act(() => { select.value = style; select.dispatchEvent(new Event('change', { bubbles: true })); });
+      expect(getSettings().statusBarPathStyle).toBe(style);
+      expect(JSON.parse(localStorage.getItem('folia-settings')!).statusBarPathStyle).toBe(style);
+    }
+  });
+
   it('renders all 6 built-in theme cards; 古典未激活时为锁定卡(ISS-216)', async () => {
     await act(async () => {
       root.render(<AppearanceSection />);

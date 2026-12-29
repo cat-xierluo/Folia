@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeMarkdownImagePaths } from './markdownImagePathNormalizer';
+import { hasPendingManagedImage, normalizeMarkdownImagePaths } from './markdownImagePathNormalizer';
+
+describe('hasPendingManagedImage', () => {
+  const image = '![图（待落盘）](blob:http://localhost/a-b)';
+
+  it('识别会话中的待写入图片，不拦截普通链接和代码示例', () => {
+    expect(hasPendingManagedImage('正文' + image)).toBe(true);
+    expect(hasPendingManagedImage('[链接（待落盘）](blob:sample) ![示例](blob:sample)')).toBe(false);
+    expect(hasPendingManagedImage('\\' + image)).toBe(false);
+    expect(hasPendingManagedImage('`' + image + '`')).toBe(false);
+    expect(hasPendingManagedImage('~~~md\r\n' + image + '\r\n~~~')).toBe(false);
+    expect(hasPendingManagedImage('~~~md\n' + image + '\n~~~\n' + image)).toBe(true);
+  });
+});
 
 // ISS-194 用户报告的真实文档行（听悟转录导出，目录名含空格 / `+` / 全角冒号）。
 // 未经归一化时 Lute 按 CommonMark 拒绝解析为图片、整行按普通文本渲染。

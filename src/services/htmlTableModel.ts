@@ -46,6 +46,7 @@ export function parseHtmlTableModel(input: string | HTMLTableElement): HtmlTable
   if (!table) return emptyModel();
 
   const rows = collectRows(table, source);
+  const groupEnds = sectionGroupEnds(rows);
   const grid: (HtmlTableGridSlot | undefined)[][] = [];
   const modelRows: HtmlTableRowModel[] = [];
   let colCount = 0;
@@ -58,8 +59,11 @@ export function parseHtmlTableModel(input: string | HTMLTableElement): HtmlTable
     getDirectCells(entry.row).forEach((cellElement) => {
       while (grid[rowIndex][colIndex]) colIndex += 1;
 
-      const rowSpan = parseSpan(cellElement.getAttribute('rowspan'));
-      const colSpan = parseSpan(cellElement.getAttribute('colspan'));
+      const remainingRows = groupEnds[rowIndex] - rowIndex;
+      const rowSpan = cellElement.rowSpan === 0
+        ? remainingRows
+        : Math.min(cellElement.rowSpan, remainingRows);
+      const colSpan = cellElement.colSpan;
       const cell: HtmlTableCellModel = {
         rowIndex,
         colIndex,
@@ -137,6 +141,7 @@ export function serializeHtmlTableModel(model: HtmlTableModel): string {
 export function rebuildHtmlTableModel(model: HtmlTableModel): HtmlTableModel {
   const grid: (HtmlTableGridSlot | undefined)[][] = [];
   let colCount = 0;
+  const groupEnds = sectionGroupEnds(model.rows);
 
   const rows = model.rows.map((row, rowIndex) => {
     let colIndex = 0;
@@ -145,8 +150,8 @@ export function rebuildHtmlTableModel(model: HtmlTableModel): HtmlTableModel {
     const cells = row.cells.map((sourceCell) => {
       while (grid[rowIndex][colIndex]) colIndex += 1;
 
-      const rowSpan = Math.max(1, Math.floor(sourceCell.rowSpan || 1));
-      const colSpan = Math.max(1, Math.floor(sourceCell.colSpan || 1));
+      const rowSpan = Math.min(Math.max(1, Math.floor(sourceCell.rowSpan || 1)), groupEnds[rowIndex] - rowIndex);
+      const colSpan = Math.min(1000, Math.max(1, Math.floor(sourceCell.colSpan || 1)));
       const cell: HtmlTableCellModel = {
         ...sourceCell,
         rowIndex,
@@ -191,6 +196,20 @@ export function rebuildHtmlTableModel(model: HtmlTableModel): HtmlTableModel {
     attrs: { ...model.attrs },
     preservedChildrenHtml: [...model.preservedChildrenHtml],
   };
+}
+
+// 反向扫描一次，记录每个行组的结束位置（不含），避免每个单元格重复扫描。
+function sectionGroupEnds(rows: Array<{ section: HtmlTableSection; sectionIndex: number }>): number[] {
+  const ends = new Array<number>(rows.length);
+  let end = rows.length;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const next = rows[index + 1];
+    if (next && (rows[index].section !== next.section || rows[index].sectionIndex !== next.sectionIndex)) {
+      end = index + 1;
+    }
+    ends[index] = end;
+  }
+  return ends;
 }
 
 interface SectionGroup {
@@ -353,11 +372,6 @@ function getDirectCells(row: HTMLTableRowElement): HTMLTableCellElement[] {
   return Array.from(row.children).filter(
     (child): child is HTMLTableCellElement => child.tagName === 'TD' || child.tagName === 'TH',
   );
-}
-
-function parseSpan(value: string | null): number {
-  const parsed = Number.parseInt(value ?? '1', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
 }
 
 function normalizeText(text: string): string {

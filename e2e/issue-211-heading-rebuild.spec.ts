@@ -339,9 +339,6 @@ test.describe('production heading boundary', () => {
         ]));
       }
       await cdp.detach();
-      // Known independent bug: delayed options.input drops edits while unfocused.
-      // Only the persistence assertion is expected to fail; DOM/end/cleanup above must pass.
-      test.fail(true, 'Existing unfocused input save gate; not repaired by the heading boundary fix');
       await expect.poll(() => persistedSource(page)).toBe(path === 'heading-composition'
         ? '## 五六、违规的代价\n\n正文\n' : '## 六、违规的代价\n\n正五文\n');
     });
@@ -354,23 +351,27 @@ test.describe('production heading boundary', () => {
       await page.keyboard.press('Backspace');
       await page.keyboard.type('## ');
       const cdp = await context.newCDPSession(page);
-      await armHeadingFrame(page, 'input');
-      await cdp.send('Input.imeSetComposition', { text: '中文标题', selectionStart: 4, selectionEnd: 4 });
-      const composing = await headingFrame(page);
-      expect(composing.events).toEqual(expect.arrayContaining([
-        expect.objectContaining({ event: 'input', inputType: 'insertCompositionText', isComposing: true, isTrusted: true }),
-      ]));
-      await expect(page.locator(`${editorSelector} [data-type="heading-marker"][contenteditable="false"]`)).toHaveCount(0);
+      for (const text of ['中文', '中文标题']) {
+        await armHeadingFrame(page, 'input');
+        await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+        const composing = await headingFrame(page);
+        expect(composing.events).toEqual(expect.arrayContaining([
+          expect.objectContaining({ event: 'input', inputType: 'insertCompositionText', isComposing: true, isTrusted: true, data: text }),
+        ]));
+        expect(composing.text, JSON.stringify(composing)).toBe(text);
+        expect(composing.prefix).toBe(text);
+      }
       if (check === 'preedit-visibility') {
-        await cdp.detach();
-        test.fail(true, 'Existing empty-heading preedit is hidden inside the only editable marker');
-        expect(composing.text, JSON.stringify(composing)).toBe('中文标题');
-        expect(composing.prefix).toBe('中文标题');
+        await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+        await expect(page.locator(`${editorSelector} h2`)).not.toContainText('中文标题');
+        await page.keyboard.insertText('重新输入');
+        await expect.poll(() => persistedSource(page)).toBe('## 重新输入\n');
       } else {
         await cdp.send('Input.insertText', { text: '中文标题' });
         await expect.poll(() => persistedSource(page)).toBe('## 中文标题\n');
-        await cdp.detach();
       }
+      await expect(page.locator(`${editorSelector} [data-type="heading-marker"][contenteditable="false"]`)).toHaveCount(0);
+      await cdp.detach();
     });
   }
 

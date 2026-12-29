@@ -165,8 +165,8 @@ function normalizeImageDestinationsInLine(line: string): string {
   return out + line.slice(cursor);
 }
 
-/** 把一行按行内代码 span 切开，仅对 span 之外的部分做图片目标归一化。 */
-function normalizeOutsideInlineCode(line: string): string {
+/** 只在行内代码之外处理图片，文档中的示例语法保持原意。 */
+function mapOutsideInlineCode(line: string, transform: (text: string) => string): string {
   if (!line.includes('![')) return line;
 
   let out = '';
@@ -174,10 +174,10 @@ function normalizeOutsideInlineCode(line: string): string {
   INLINE_CODE_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = INLINE_CODE_PATTERN.exec(line)) !== null) {
-    out += normalizeImageDestinationsInLine(line.slice(cursor, match.index)) + match[0];
+    out += transform(line.slice(cursor, match.index)) + match[0];
     cursor = match.index + match[0].length;
   }
-  return out + normalizeImageDestinationsInLine(line.slice(cursor));
+  return out + transform(line.slice(cursor));
 }
 
 /**
@@ -187,6 +187,21 @@ function normalizeOutsideInlineCode(line: string): string {
  * CRLF（\r\n）文档与 LF 文档同等处理，换行风格逐字节保留（不顺手改写）。
  */
 export function normalizeMarkdownImagePaths(markdown: string): string {
+  return mapImageText(markdown, normalizeImageDestinationsInLine);
+}
+
+/** 恢复会话后内存图片已失效。只识别 Folia 待落盘占位，跳过代码和普通 blob 链接。 */
+export function hasPendingManagedImage(markdown: string): boolean {
+  if (!markdown.includes('（待落盘）](blob:')) return false;
+  let pending = false;
+  mapImageText(markdown, (text) => {
+    pending ||= /(?<!\\)!\[[^\]\r\n]*（待落盘）\]\(blob:[^\s)]+\)/u.test(text);
+    return text;
+  });
+  return pending;
+}
+
+function mapImageText(markdown: string, transform: (text: string) => string): string {
   if (!markdown || !markdown.includes('](')) return markdown;
 
   const lines = markdown.split('\n');
@@ -220,7 +235,7 @@ export function normalizeMarkdownImagePaths(markdown: string): string {
       continue;
     }
 
-    const normalized = normalizeOutsideInlineCode(content);
+    const normalized = mapOutsideInlineCode(content, transform);
     changed = changed || normalized !== content;
     out.push(normalized + crlfSuffix);
   }

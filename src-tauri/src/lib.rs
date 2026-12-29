@@ -80,6 +80,7 @@ const MAX_EXPORT_BYTES: usize = 200 * 1024 * 1024;
 /// rel=stylesheet>` / `video|audio|source` / `poster` / `<img>` / 字体——
 /// 与编辑器图片通道（media_mime_type，仅图片）语义不同，独立白名单：
 /// 脚本/样式/媒体/字体 + 图片。视频大小上限单独评估（见 MAX_MEDIA_BYTES）。
+#[cfg(test)]
 const PRESENTATION_RESOURCE_EXTENSIONS: &[&str] = &[
   // 图片（与 media_mime_type 一致）
   "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif",
@@ -374,7 +375,7 @@ fn write_binary_export(request: tauri::ipc::Request) -> Result<(), String> {
   write_export_bytes(&path, bytes.as_ref())
 }
 
-/// 将粘贴 / 拖入的图片字节原子落盘到文档同目录的 `<doc>.assets/` 子目录
+/// 将粘贴 / 拖入的图片字节写入文档同目录的 `<doc>.assets/` 子目录，原子分配不冲突的文件名
 /// （DEC-119 决策 6/7，ISS-179 Phase 3 最小落盘）。
 ///
 /// 路径解析：`documentPath` 的父目录 + `assetRelativePath` → 目标绝对路径。
@@ -396,7 +397,9 @@ fn write_managed_asset(
   document_path: String,
   asset_relative_path: String,
   bytes: Vec<u8>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+  use std::io::Write;
+
   let doc_path = PathBuf::from(&document_path);
   if !is_absolute_path(&doc_path) {
     return Err(format!("document path must be absolute: {document_path}"));
@@ -470,22 +473,50 @@ fn write_managed_asset(
   let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
     format!("failed to canonicalize document directory: {error}")
   })?;
-  let canonical_target = canonical_parent.join(&normalized_rel);
-  if !canonical_target.starts_with(&canonical_parent) {
-    return Err(format!(
-      "resolved asset path escapes document directory: {}",
-      canonical_target.display()
-    ));
+  if is_denied_root(&canonical_parent) {
+    return Err(format!("resolved document directory is on the denied roots list: {}", canonical_parent.display()));
+  }
+  let asset_dir = canonical_parent.join(&expected_dir);
+  match std::fs::create_dir(&asset_dir) {
+    Ok(()) => {},
+    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+    Err(error) => return Err(format!("failed to create asset directory: {error}")),
+  }
+  // 大小写不敏感的卷会保留已有目录的大小写，目录也可能是指向本地子目录的链接。
+  // 以真实路径的组件划定边界，不能通过链接写到父目录本身或其外部。
+  let canonical_assets = std::fs::canonicalize(&asset_dir)
+    .map_err(|error| format!("failed to canonicalize asset directory: {error}"))?;
+  if canonical_assets == canonical_parent || !canonical_assets.starts_with(&canonical_parent)
+    || is_denied_root(&canonical_assets) {
+    return Err(format!("resolved asset directory escapes document directory: {}", canonical_assets.display()));
+  }
+  if !canonical_assets.is_dir() {
+    return Err(format!("asset path is not a directory: {}", canonical_assets.display()));
   }
 
-  // 确保目标目录存在（`<doc>.assets/` 可能尚未创建）。
-  if let Some(dir) = canonical_target.parent() {
-    std::fs::create_dir_all(dir)
-      .map_err(|error| format!("failed to create asset directory: {error}"))?;
+  let file_name = segments[1];
+  // 上方已校验图片扩展名。
+  let dot = file_name.rfind('.').expect("validated image extension");
+  let (stem, extension) = file_name.split_at(dot);
+  // 同名文件过多时也限制尝试次数。
+  for index in 1..=10_000 {
+    let candidate = if index == 1 {
+      file_name.to_string()
+    } else {
+      format!("{stem}-{index}{extension}")
+    };
+    let path = canonical_assets.join(&candidate);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+      Ok(mut file) => {
+        // 创建后若路径已被其他进程替换，按路径清理会误删他人文件。失败时报告残片路径。
+        file.write_all(&bytes).map_err(|error| format!("failed to write asset (partial file may remain at {}): {error}", path.display()))?;
+        return Ok(candidate);
+      },
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(error) => return Err(format!("failed to create asset: {error}")),
+    }
   }
-
-  std::fs::write(&canonical_target, &bytes)
-    .map_err(|error| format!("failed to write asset: {error}"))
+  Err(format!("failed to allocate asset filename after 10000 attempts: {file_name}"))
 }
 
 /// 媒体文件大小上限：base64 膨胀 4/3（20MB 源 → ~27MB 字符串），WebView
@@ -2098,12 +2129,13 @@ mod tests {
     std::fs::write(&doc, b"# doc").unwrap();
 
     let asset_rel = "案件.assets/pasted-1.png";
-    write_managed_asset(
+    let name = write_managed_asset(
       doc.to_string_lossy().to_string(),
       asset_rel.into(),
       b"\x89PNG\r\n".to_vec(),
     )
     .unwrap();
+    assert_eq!(name, "pasted-1.png");
 
     let written = std::fs::read(dir.join(asset_rel)).unwrap();
     assert_eq!(written, b"\x89PNG\r\n");
@@ -2156,22 +2188,118 @@ mod tests {
     assert!(err.contains("must be absolute"), "got: {err}");
   }
 
-  /// write_managed_asset：同名字节重复写入（覆盖更新）仍正常。
+  /// 同名资源必须保留旧内容，并返回实际分配的文件名。
   #[test]
-  fn write_managed_asset_overwrites_existing_file() {
-    let dir = temp_path("asset-overwrite");
+  fn write_managed_asset_preserves_existing_file_and_returns_allocated_name() {
+    let dir = temp_path("asset-collision");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let doc = dir.join("doc.md");
-    std::fs::write(&doc, b"").unwrap();
+    let doc_path = doc.to_string_lossy().to_string();
+    let first = write_managed_asset(doc_path.clone(), "doc.assets/img.png".into(), b"v1".to_vec()).unwrap();
+    let second = write_managed_asset(doc_path.clone(), "doc.assets/img.png".into(), b"v2".to_vec()).unwrap();
+    let third = write_managed_asset(doc_path, "doc.assets/img.png".into(), b"v3".to_vec()).unwrap();
+    assert_eq!((first.as_str(), second.as_str(), third.as_str()), ("img.png", "img-2.png", "img-3.png"));
+    assert_eq!(std::fs::read(dir.join("doc.assets/img.png")).unwrap(), b"v1");
+    assert_eq!(std::fs::read(dir.join("doc.assets/img-2.png")).unwrap(), b"v2");
+    assert_eq!(std::fs::read(dir.join("doc.assets/img-3.png")).unwrap(), b"v3");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
-    let asset_rel = "doc.assets/img.png";
-    write_managed_asset(doc.to_string_lossy().to_string(), asset_rel.into(), b"v1".to_vec())
-      .unwrap();
-    write_managed_asset(doc.to_string_lossy().to_string(), asset_rel.into(), b"v2".to_vec())
-      .unwrap();
+  #[test]
+  fn write_managed_asset_allocates_unique_names_concurrently() {
+    let dir = temp_path("asset-concurrent");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = dir.join("doc.md").to_string_lossy().to_string();
+    let barrier = Arc::new(std::sync::Barrier::new(12));
+    let threads: Vec<_> = (0..12u8).map(|value| {
+      let doc = doc.clone();
+      let barrier = barrier.clone();
+      std::thread::spawn(move || {
+        barrier.wait();
+        (write_managed_asset(doc, "doc.assets/img.PNG".into(), vec![value]).unwrap(), value)
+      })
+    }).collect();
+    let results: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
+    let names: std::collections::HashSet<_> = results.iter().map(|(name, _)| name).collect();
+    assert_eq!(names.len(), 12);
+    for (name, value) in results {
+      assert_eq!(std::fs::read(dir.join("doc.assets").join(name)).unwrap(), vec![value]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
-    assert_eq!(std::fs::read(dir.join(asset_rel)).unwrap(), b"v2");
+  #[test]
+  fn write_managed_asset_respects_volume_case_sensitivity() {
+    let dir = temp_path("asset-case");
+    let existing = dir.join("Report.assets");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("image.png"), b"old").unwrap();
+    let shared = dir.join("report.assets").is_dir();
+    let name = write_managed_asset(
+      dir.join("report.md").to_string_lossy().to_string(),
+      "report.assets/image.png".into(), b"new".to_vec(),
+    ).unwrap();
+    assert_eq!(name, if shared { "image-2.png" } else { "image.png" });
+    assert_eq!(std::fs::read(existing.join("image.png")).unwrap(), b"old");
+    assert_eq!(std::fs::read(dir.join("report.assets").join(name)).unwrap(), b"new");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn write_managed_asset_accepts_link_to_child_directory_only() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_path("asset-local-link");
+    let images = dir.join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    symlink("images", dir.join("doc.assets")).unwrap();
+    let name = write_managed_asset(
+      dir.join("doc.md").to_string_lossy().to_string(),
+      "doc.assets/image.png".into(), b"new".to_vec(),
+    ).unwrap();
+    assert_eq!(std::fs::read(images.join(name)).unwrap(), b"new");
+    symlink(".", dir.join("same.assets")).unwrap();
+    assert!(write_managed_asset(
+      dir.join("same.md").to_string_lossy().to_string(),
+      "same.assets/root.png".into(), vec![1],
+    ).is_err());
+    assert!(!dir.join("root.png").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn write_managed_asset_rejects_link_outside_document_directory() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_path("asset-symlink");
+    let _ = std::fs::remove_dir_all(&dir);
+    let outside = dir.join("outside");
+    let docs = dir.join("docs");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    symlink(&outside, docs.join("doc.assets")).unwrap();
+    let result = write_managed_asset(docs.join("doc.md").to_string_lossy().to_string(), "doc.assets/img.png".into(), b"payload".to_vec());
+    assert!(result.is_err());
+    assert!(!outside.join("img.png").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn write_managed_asset_does_not_follow_existing_file_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_path("asset-file-symlink");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("doc.assets")).unwrap();
+    let outside = dir.join("outside.png");
+    std::fs::write(&outside, b"original").unwrap();
+    symlink(&outside, dir.join("doc.assets/img.png")).unwrap();
+    let name = write_managed_asset(dir.join("doc.md").to_string_lossy().to_string(), "doc.assets/img.png".into(), b"new".to_vec()).unwrap();
+    assert_eq!(name, "img-2.png");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+    assert_eq!(std::fs::read(dir.join("doc.assets/img-2.png")).unwrap(), b"new");
     let _ = std::fs::remove_dir_all(&dir);
   }
 

@@ -554,6 +554,20 @@ export function AppearanceSection({ onOpenLicense }: AppearanceSectionProps) {
         </select>
       </div>
 
+      <div className="settings-row">
+        <div className="settings-label">{t('statusBarPathLabel')}</div>
+        <select
+          className="settings-select"
+          aria-label={t('statusBarPathLabel')}
+          value={settings.statusBarPathStyle}
+          onChange={(event) => updateSettings({ statusBarPathStyle: event.target.value as AppSettings['statusBarPathStyle'] })}
+        >
+          <option value="middle">{t('statusBarPathMiddle')}</option>
+          <option value="basename">{t('statusBarPathBasename')}</option>
+          <option value="full">{t('statusBarPathFull')}</option>
+        </select>
+      </div>
+
       {/* 总是固定大纲：原先只在大纲固定态面板内提供开关，现收敛到设置页；
           AppLayout 经 useSettings 订阅变更即时生效。 */}
       <div className="settings-row">

@@ -83,6 +83,13 @@ describe('TabBar', () => {
     expect(html).toContain('data-draft-too-large');
   });
 
+  it('DOCX 只保留路径时不显示草稿过大的提示', () => {
+    const doc = tab('a', 'a.docx', false, false);
+    doc.file.fileType = 'docx';
+    const html = render({ ...baseProps, tabs: [doc], activeTabId: doc.id });
+    expect(html).not.toContain('data-draft-too-large');
+  });
+
   it('正常标签（draftPersisted=true）无 data-draft-too-large 标记', () => {
     const html = render({ ...baseProps, tabs: [tab('a', 'a.md', false, true)], activeTabId: 'a' });
     expect(html).not.toContain('data-draft-too-large');
