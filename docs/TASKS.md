@@ -109,6 +109,7 @@
 - **范围：** Vite 8.0.13→8.1.7、Vitest 4.1.11→4.1.12、ESLint 传递依赖 cross-spawn 7.0.6→7.1.1，以及它们要求的开发依赖版本。未变更任何生产依赖。Vite/Windows batch 两条 critical 公告的前置条件为网络暴露开发服务和 Windows 不可信参数；未证实 Folia 的实际攻击路径。
 - [x] 干净 npm ci（不执行安装脚本）、现有 ESLint 严格校验、Vitest 86 文件 / 1113 项、typecheck、Vite 生产 build（最大 JS chunk 372.74 kB）、Rust 95 项及 locked cargo check。原有 jsdom Node engine 警告仍在（本机 24.14.0，jsdom 要求 24.15.0，未扩大）。
 - [x] 官方已复核公告库 2c4d756，本地版本匹配 main 72→54，移除 18 条（含两条 critical），无新增；另一个生产补丁 #240 已独立处理 19 条生产匹配及重叠的两条 dev nanoid 匹配。未外发依赖清单。
+- **CI 绑定修复：** 两个 Ubuntu job 保留显式安装原生绑定，安装前从 lockfile 读取 Rolldown 与 Lightning CSS 的 Linux 绑定版本，安装后检查父包与绑定版本并加载模块；Node 脚本回归覆盖两处工作流、锁文件缺失/不一致、已安装版本漂移和装载失败。当前锁定版本分别为 1.1.8 和 1.32.0。`node --test scripts/ci-native-bindings.test.mjs` 在原工作流接线下退出 1，修复后 4/4 通过、退出 0；两处安装脚本 `bash -n` 及 YAML 解析通过。当前无 node_modules，Linux GitHub Actions 的实际安装与装载待 CI 验证。
 - **验收：** 完整浏览器 E2E 226/226 通过（已有 Chromium 1255；锁定 1234 未安装，临时配置不入仓）；不以公告数量替代真实安全性，不声称已在 Windows 原生复现攻击。
 
 ### GitHub Issue #211：标题起点编辑边界（2026-10-24 至 25，北京时间，dot 按用户要求）
