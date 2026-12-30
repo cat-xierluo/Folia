@@ -42,30 +42,21 @@ import { findHtmlTableBlocks } from '../htmlTableBlockService';
  *
  * @param content  Markdown 源文本
  * @param preset   导出预设，未提供时使用默认预设 (legal)
- * @param options  额外选项（暂仅预留 fileName）
+ * @param options  额外选项（docPath 为本次导出的相对资源路径基准）
  */
-// ISS-201 review MAJOR-2:图片相对路径需要文档目录作解析锚点。parser 内部
-// 调用链(parseLines → parseMarkdownLines → addImage)层级深,全链改签名
-// 侵入过大,用模块级上下文(单次导出为同步/顺序异步执行,无并发交错)。
-// markdownToDocx 设定 → finally 清空,调用方不可重入并行导出(现状亦无此用法)。
-let docPathContext: string | undefined;
-
 export async function markdownToDocx(
   content: string,
   preset?: PresetConfig,
   options?: { fileName?: string; docPath?: string },
 ): Promise<Blob> {
-  docPathContext = options?.docPath;
-  try {
-    return await markdownToDocxInner(content, preset);
-  } finally {
-    docPathContext = undefined;
-  }
+  // 图片读取期间可切换标签开始另一份导出；路径必须始终属于本次调用。
+  return markdownToDocxInner(content, preset, options?.docPath);
 }
 
 async function markdownToDocxInner(
   content: string,
   preset?: PresetConfig,
+  docPath?: string,
 ): Promise<Blob> {
   const config = preset ?? getPreset(DEFAULT_PRESET_ID);
 
@@ -73,7 +64,7 @@ async function markdownToDocxInner(
   const processed = content.replace(/<!--[\s\S]*?-->/g, '');
 
   // 2. 状态机 → 段落
-  const paragraphs = await parseLines(processed, config);
+  const paragraphs = await parseLines(processed, config, docPath);
 
   // 3. 组装文档
   const doc = new Document({
@@ -122,14 +113,14 @@ async function markdownToDocxInner(
 type ParserState = 'normal' | 'code_block' | 'mermaid_block';
 
 // Exported for Word export parser regression tests.
-export async function parseLines(content: string, config: PresetConfig): Promise<FileChild[]> {
+export async function parseLines(content: string, config: PresetConfig, docPath?: string): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const tableBlocks = findHtmlTableBlocks(content);
   let cursor = 0;
 
   for (const block of tableBlocks) {
     if (block.start > cursor) {
-      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config));
+      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config, docPath));
     }
 
     paragraphs.push(createHtmlTable(block.html, config));
@@ -137,13 +128,13 @@ export async function parseLines(content: string, config: PresetConfig): Promise
   }
 
   if (cursor < content.length) {
-    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config));
+    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config, docPath));
   }
 
   return paragraphs;
 }
 
-async function parseMarkdownLines(content: string, config: PresetConfig): Promise<FileChild[]> {
+async function parseMarkdownLines(content: string, config: PresetConfig, docPath?: string): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const lines = content.split('\n');
 
@@ -281,7 +272,7 @@ async function parseMarkdownLines(content: string, config: PresetConfig): Promis
     const imgMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
     if (imgMatch) {
       flushTable();
-      const imgParagraphs = await addImage(imgMatch[2], imgMatch[1], config);
+      const imgParagraphs = await addImage(imgMatch[2], imgMatch[1], config, docPath);
       paragraphs.push(...imgParagraphs);
       continue;
     }
@@ -735,6 +726,7 @@ async function addImage(
   url: string,
   alt: string,
   config: PresetConfig,
+  docPath?: string,
 ): Promise<Paragraph[]> {
   const caption = createImageCaption(alt, config);
   // 创建文本占位符（降级方案）
@@ -794,8 +786,8 @@ async function addImage(
         // 含悬空 % 的畸形路径按原样尝试,由后续白名单/黑名单拒绝
       }
       let filePath = decoded;
-      if (docPathContext && !/^([A-Za-z]:[\\/]|\/)/.test(decoded)) {
-        const dir = docPathContext.replaceAll('\\', '/').slice(0, docPathContext.replaceAll('\\', '/').lastIndexOf('/') + 1);
+      if (docPath && !/^([A-Za-z]:[\\/]|\/)/.test(decoded)) {
+        const dir = docPath.replaceAll('\\', '/').slice(0, docPath.replaceAll('\\', '/').lastIndexOf('/') + 1);
         filePath = dir + decoded;
       }
 

@@ -757,6 +757,13 @@
 - **问题摘要:** 系统已知 Folia 能打开 .md 但不会自动设为默认。设置页新增按钮一键注册为系统 .md/.markdown 默认打开程序：macOS 新增 Rust 命令 `set_as_default_markdown_app` 调 `LSSetDefaultRoleHandlerForContentType`（UTI `net.daringfireball.markdown`，bundle id 取自 tauri.conf.json identifier）；非 macOS 返回 `unsupported` 哨兵串，前端展示引导文案。用 `std::process::Command` 而非 Tauri shell plugin 避免引入 shell 执行权限。
 - **验证:** 见 CHANGELOG [Unreleased]；Rust `build_set_default_markdown_jxa` 纯函数断言 + 前端 `defaultAppService.test`（6 case）+ `GeneralSection.test`（5 case）。**NOT_VERIFIED**：osascript 经 `LSSetDefaultRoleHandlerForContentType` 真正改变系统默认应用须真机验证。详见 DEC-137。
 
+### Word 并行导出隔离（数据完整性审计候选，2026-12-30）
+
+- [x] **复现：** 主线 Chromium 应用中从合成文档 a 发起 Word 导出，在首张相对图片读取期间切换到 b 发起第二份导出。四张不同色 1px PNG 分属两个合成目录。按顺序释放读取后，旧实现 a 的实际 DOCX 嵌入 b 的第二张图，b 的实际 DOCX 缺失第二张图；正文保持各自正确。仅 native IPC 被模拟，实际转换、保存入口和 ZIP 内容均验证。
+- [x] **修复：** 各次 `markdownToDocx` 独立携带 `docPath`，经解析分块、图片读取传递，无共享模块可变状态。保留现有绝对/相对路径、读图命令、失败文本占位与单文档导出；不改权限、文档保存、编码或另存语义。
+- [x] **验证：** 红绿浏览器回归检查两份文件的相对路径与精确 PNG 字节、正文、普通缺图占位；生产构建入口同时通过恢复副本异目录另存后 Word 出件的既有单次导出测试。Vitest 1113/1113、typecheck、lint、build、离线 Cargo check 通过；布局和文档完整性 E2E 125/125，最终增强用例与既有单文档导出的生产构建 E2E 2/2。
+- [ ] **待验：** 原生 macOS WKWebView 和 Windows WebView2 的真实保存对话框与并行导出落盘尚未覆盖，保持 draft，待复核。
+
 ## 进度日志
 
 ### 面板异常隔离、快捷新建和草稿返回（2026-12-29）

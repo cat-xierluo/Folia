@@ -1817,3 +1817,88 @@ test('重名图片写入的实际文件名用于最终正文', async ({ page }) 
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem('lastWrite'))).toContain('./一%20审.assets/exhibit-2.png');
   await expect(page.locator('[data-dirty]')).toHaveCount(0);
 });
+
+test('同窗口交错导出两份 Word 保持各自的相对图像与输出内容', async ({ page }) => {
+  const images: Record<string, string> = {
+    '/synthetic/a/one.png': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    '/synthetic/a/two.png': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC',
+    '/synthetic/b/one.png': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC',
+    '/synthetic/b/two.png': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4/58BAAT/Af9dfQKHAAAAAElFTkSuQmCC',
+  };
+  await page.addInitScript((images) => {
+    localStorage.setItem('folia-settings', JSON.stringify({ autoSave: false, autoUpdateCheck: false, reopenLastFile: true }));
+    const tabs = ['a', 'b'].map((id) => {
+      const text = `文档 ${id}\n\n![第一张](./one.png)\n\n![第二张](./two.png)`
+        + (id === 'a' ? '\n\n![缺失图](./absent.png)' : '');
+      return {
+        id, isPlaceholder: false, draftPersisted: true, editorMode: 'source', rightPanelMode: 'none',
+        file: { path: `/synthetic/${id}/${id}.md`, name: `${id}.md`, content: text, lastSavedContent: text, dirty: false, fileType: 'markdown', diskBaseline: 'utf8' },
+      };
+    });
+    localStorage.setItem('folia.session.v1', JSON.stringify({ version: 1, recentFiles: [], activeTabId: 'a', tabs }));
+    let callback = 0;
+    const reads: string[] = [];
+    const exports: Record<string, number[]> = {};
+    Object.assign(window, {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+        transformCallback: () => ++callback,
+        unregisterCallback() {},
+        convertFileSrc: () => 'about:blank',
+        async invoke(cmd: string, args: Record<string, unknown>, options?: { headers?: Record<string, string> }) {
+          if (cmd === 'pending_opened_paths') return [];
+          if (cmd === 'plugin:event|listen') return args.handler;
+          if (cmd === 'plugin:window|get_all_windows') return ['main'];
+          if (cmd === 'read_presentation_resource') {
+            const path = String(args.path);
+            reads.push(path);
+            sessionStorage.setItem('wordReads', JSON.stringify(reads));
+            if (path.endsWith('/one.png')) {
+              const id = path.includes('/a/') ? 'a' : 'b';
+              await new Promise<void>((resolve) => window.addEventListener(`release-word-${id}`, () => resolve(), { once: true }));
+            }
+            const png = images[path];
+            if (!png) throw new Error('合成图片不在此目录');
+            return Uint8Array.from(atob(png), (c) => c.charCodeAt(0)).buffer;
+          }
+          if (cmd === 'plugin:dialog|save') {
+            const name = String(args.defaultPath ?? (args.options as { defaultPath?: string })?.defaultPath);
+            return '/synthetic/' + name;
+          }
+          if (cmd === 'write_binary_export') {
+            const path = decodeURIComponent(options?.headers?.['x-folia-export-path'] ?? '');
+            exports[path] = Array.from(new Uint8Array(args as unknown as ArrayBuffer));
+            sessionStorage.setItem('wordExports', JSON.stringify(exports));
+          }
+        },
+      },
+    });
+  }, images);
+  await page.goto('/');
+  await expect(page.locator('.cm-content')).toContainText('文档 a');
+  await page.keyboard.press('Control+Shift+KeyE');
+  const readPaths = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('wordReads') ?? '[]') as string[]);
+  await expect.poll(readPaths).toEqual(['/synthetic/a/one.png']);
+  // 用户可以在第一份尚在读慢图、未出现保存框时切到另一标签并再次导出。
+  await page.locator('.tabbar-tab').last().click();
+  await expect(page.locator('.cm-content')).toContainText('文档 b');
+  await page.keyboard.press('Control+Shift+KeyE');
+  await expect.poll(readPaths).toEqual(['/synthetic/a/one.png', '/synthetic/b/one.png']);
+  await page.evaluate(() => window.dispatchEvent(new Event('release-word-a')));
+  const output = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('wordExports') ?? '{}') as Record<string, number[]>);
+  await expect.poll(async () => Object.keys(await output())).toContain('/synthetic/a.docx');
+  await page.evaluate(() => window.dispatchEvent(new Event('release-word-b')));
+  await expect.poll(async () => Object.keys(await output())).toContain('/synthetic/b.docx');
+  expect.soft(await readPaths()).toEqual(['/synthetic/a/one.png', '/synthetic/b/one.png', '/synthetic/a/two.png', '/synthetic/a/absent.png', '/synthetic/b/two.png']);
+  const exports = await output();
+  for (const id of ['a', 'b']) {
+    const zip = await JSZip.loadAsync(Uint8Array.from(exports[`/synthetic/${id}.docx`]));
+    const media = await Promise.all(zip.file(/^word\/media\/.+\.png$/).map((part) => part.async('base64')));
+    expect.soft(media.sort(), `文档 ${id} 只嵌入该目录原始图像`).toEqual([images[`/synthetic/${id}/one.png`], images[`/synthetic/${id}/two.png`]].sort());
+    const xml = await zip.file('word/document.xml')!.async('string');
+    expect(xml).toContain(`文档 ${id}`);
+    if (id === 'a') expect(xml).toContain('[图片: 缺失图]');
+    else expect(xml).not.toContain('[图片:');
+  }
+});

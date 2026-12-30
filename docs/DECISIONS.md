@@ -1877,6 +1877,8 @@ npm `docx` 包与 python-docx 功能完全对等（rowspan/CJK 字体 API 更好
 - 需要添加 Tauri 二进制文件读写权限
 - Mermaid 图表在 Word 导出中降级为文本
 
+**补充（2026-12-30）：** Word 导出在等待图片读取期间，用户仍可切换标签发起另一份导出。相对资源路径仅沿本次 `markdownToDocx` → `parseLines` → `parseMarkdownLines` → `addImage` 调用链传递，移除可被其他调用覆盖或清空的模块状态；不改变导出顺序、资源访问权限、单次导出的路径解析及读取失败占位策略。
+
 ### [DEC-001] - 2026-05-15 - 桌面框架选型：Tauri v2
 
 **背景**
