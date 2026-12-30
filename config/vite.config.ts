@@ -23,6 +23,8 @@ export default defineConfig({
     },
   },
   build: {
+    // 仅在面板模块加载失败后读取，用构建时的真实文件名重试，避免猜测分包哈希。
+    manifest: 'build-manifest.json',
     rolldownOptions: {
       output: {
         codeSplitting: {
