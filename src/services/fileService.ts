@@ -32,9 +32,27 @@ async function readDocumentBytes(path: string): Promise<Uint8Array> {
   return readFile(path);
 }
 
+class InvalidDocumentEncodingError extends Error {
+  readonly encoding: DefaultEncoding;
+
+  constructor(encoding: DefaultEncoding) {
+    super(`Document contains bytes that cannot be decoded as ${encoding}`);
+    this.name = 'InvalidDocumentEncodingError';
+    this.encoding = encoding;
+  }
+}
+
 function decodeText(data: Uint8Array, encoding: DefaultEncoding): string {
   const label = encoding === 'UTF-8' ? 'utf-8' : encoding.toLowerCase();
-  return new TextDecoder(label).decode(data);
+  // A decoded replacement character would otherwise become part of the editable
+  // document and could be saved over the original bytes. Valid literal U+FFFD
+  // remains allowed: only invalid byte sequences are rejected.
+  const decoder = new TextDecoder(label, { fatal: true });
+  try {
+    return decoder.decode(data);
+  } catch {
+    throw new InvalidDocumentEncodingError(encoding);
+  }
 }
 
 function matchesUtf8(actual: Uint8Array, content: string): boolean {
@@ -83,17 +101,30 @@ const OVERSIZED_FILE_PATTERN = /file too large/i;
 // fileService.test.ts 的 BACKEND_DENIED_PATH_ERROR。
 const DENIED_PATH_PATTERN = /denied roots list/i;
 
-// ISS-200 review MAJOR-1:fileService 对 oversized / denied-path 错误已弹
-// 原生提示后才 throw。AppLayout 的 notifyIoError 兜底需跳过这两类,否则
+// ISS-200 review MAJOR-1:fileService 对 oversized / denied-path / invalid-encoding 错误已弹
+// 原生提示后才 throw。AppLayout 的 notifyIoError 兜底需跳过这些错误,否则
 // 用户对同一错误连看两个对话框。导出此判定作为单一事实来源(pattern 与
 // 上方两个内部 pattern 保持同步)。
 export function isAlreadyNotifiedFileError(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
-  return OVERSIZED_FILE_PATTERN.test(text) || DENIED_PATH_PATTERN.test(text);
+  return OVERSIZED_FILE_PATTERN.test(text) || DENIED_PATH_PATTERN.test(text) || error instanceof InvalidDocumentEncodingError;
 }
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// 非法编码读取明确停止并引导用户在设置里选择正确编码。
+async function notifyInvalidEncodingIfApplicable(error: unknown, name: string): Promise<void> {
+  if (!isTauriRuntime() || !(error instanceof InvalidDocumentEncodingError)) return;
+  const [{ getSettings }, { message }] = await Promise.all([
+    import('./settingsService'),
+    import('@tauri-apps/plugin-dialog'),
+  ]);
+  await message(translate(getSettings().locale, 'openFileInvalidEncodingMessage', { encoding: error.encoding }), {
+    title: name,
+    kind: 'warning',
+  });
 }
 
 // 命中超大文件错误时弹出原生提示，让用户知道为何打开失败（而非静默吞掉）。
@@ -207,6 +238,7 @@ async function readPath(path: string, encoding: DefaultEncoding): Promise<Opened
     await notifyOversizedFileIfApplicable(error, name);
     // ISS-172：路径黑名单命中同样弹原生提示，避免用户误以为打开成功。
     await notifyDeniedPathIfApplicable(error, name);
+    await notifyInvalidEncodingIfApplicable(error, name);
     throw error;
   }
 }

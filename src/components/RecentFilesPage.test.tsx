@@ -39,6 +39,8 @@ describe('RecentFilesPage', () => {
     const html = render({ ...baseProps, recentFiles: [] });
     expect(html).toContain('打开文件');
     expect(html).toContain('新建');
+    expect(html).toMatch(/title="新建 Markdown（(Cmd|Ctrl)\+N）"/);
+    expect(html).toContain('aria-keyshortcuts="Meta+N Control+N"');
   });
 
   it('渲染最近文件列表（文件名 + 路径）', () => {

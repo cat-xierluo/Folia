@@ -18,6 +18,8 @@ export interface Tab {
   draftPersisted: boolean;
   /** 是否占位标签（bootstrap/关到最后一个时补的空标签）。占位时显示最近文件首页，而非编辑器。 */
   isPlaceholder: boolean;
+  /** 新草稿或欢迎占位页的发起标签；仅保存 ID，不保存文件快照。 */
+  originTabId?: string;
   /** 文件路径失效（磁盘文件被删 / 移动，重读失败）时为 true，UI 提示「文件已丢失」并引导另存为。 */
   pathInvalid?: boolean;
   /** 接管快照或等待重读时，首次自动写入先核对磁盘。忽略只隐藏提示，不能自动覆盖。 */

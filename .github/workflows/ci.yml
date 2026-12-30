@@ -35,31 +35,15 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        # 用 npm install 而不是 npm ci：vite 8 / vitest 4 通过 rolldown-vite 引入的
-        # lightningcss / @rolldown/binding-* 是 optionalDependencies + 平台特定
-        # 原生二进制。lockfile 在开发机（darwin-arm64）生成，只有 darwin 二进制
-        # 被 materialize；CI 在 ubuntu-latest 跑 npm ci 不会下 linux 二进制，
-        # 报 Cannot find module '../lightningcss.linux-x64-gnu.node' /
-        # '../rolldown-binding.linux-x64-gnu.node'。改用 npm install 让 npm
-        # 按当前平台解析 package.json 中的 optionalDependencies 并下载匹配
-        # 二进制。代价：放弃 ISS-171 的 lockfile 严格保证（npm install 可能
-        # 漂移），但 CI 的实际用途是拦截前端回归，typecheck / lint / vitest
-        # / build 4 步独立捕获漂移；devs 本地仍可继续用 npm ci。
-        # --no-audit / --no-fund 跳过 audit 联网与 funding 提示
-        # （CONTRIBUTING §5.4 不允许外部依赖）。
-        # 第二步：lockfile 在 darwin 开发机生成时只 materialize 了 darwin-arm64 entry，
-        # 即使 npm install --include=optional 也不会重新拉 linux binary。显式
-        # `npm install --no-save` 装平台原生 binding 让 ubuntu CI 跑通。版本号
-        # 与 package-lock.json 里 rolldown / lightningcss 内部依赖声明的 1.0.1 /
-        # 1.32.0 一致；后续 vitest / vite 升级时一并改。
+        # 保留 npm install 和显式安装 Linux 绑定的跨平台兼容方式。
+        # 在安装前从 lockfile 捕获版本；安装后核对版本并实际加载原生模块。
         run: |
+          node --test scripts/ci-native-bindings.test.mjs
+          bindings=$(node scripts/ci-native-bindings.mjs specs)
+          mapfile -t binding_specs <<< "$bindings"
           npm install --include=optional --no-audit --no-fund
-          npm install --no-save --no-audit --no-fund \
-            @rolldown/binding-linux-x64-gnu@1.0.1 \
-            lightningcss-linux-x64-gnu@1.32.0
-          echo "---installed bindings---"
-          ls node_modules/@rolldown/ 2>&1
-          ls node_modules/lightningcss-linux* 2>&1 | head -3
+          npm install --no-save --no-audit --no-fund "${binding_specs[@]}"
+          node scripts/ci-native-bindings.mjs verify "${binding_specs[@]}"
 
       - name: Typecheck
         run: npm run typecheck
@@ -94,10 +78,12 @@ jobs:
 
       - name: Install dependencies
         run: |
+          node --test scripts/ci-native-bindings.test.mjs
+          bindings=$(node scripts/ci-native-bindings.mjs specs)
+          mapfile -t binding_specs <<< "$bindings"
           npm install --include=optional --no-audit --no-fund
-          npm install --no-save --no-audit --no-fund \
-            @rolldown/binding-linux-x64-gnu@1.0.1 \
-            lightningcss-linux-x64-gnu@1.32.0
+          npm install --no-save --no-audit --no-fund "${binding_specs[@]}"
+          node scripts/ci-native-bindings.mjs verify "${binding_specs[@]}"
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
