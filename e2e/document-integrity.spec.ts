@@ -332,6 +332,41 @@ async function expectAutoSaveBlocked(page: Page) {
   await expect(page.locator('.tabbar-tab--active [data-dirty]')).toHaveCount(1);
 }
 
+test('验收：普通新打开文档手动重新载入编码不匹配文件后继续编辑应保护原件', async ({ page }) => {
+  await openDocument(page, '第一份', { autoSave: true, diskContent: '原稿' });
+  await expect(page.locator('.cm-content')).toHaveText('第一份');
+  await page.getByRole('button', { name: '打开文件', exact: true }).click();
+  await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+  await page.getByRole('button', { name: '源码模式' }).click();
+  const editor = page.locator('.cm-content');
+  await expect(editor).toHaveText('原稿');
+  await expect.poll(() => page.evaluate(() => {
+    const session = JSON.parse(localStorage.getItem('folia.session.v1')!);
+    return session.tabs.find((tab: { id: string }) => tab.id === session.activeTabId)?.autoSaveGuard ?? null;
+  })).toBeNull();
+  await page.evaluate(() => {
+    const native = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> }
+    }).__TAURI_INTERNALS__;
+    const original = native.invoke.bind(native);
+    native.invoke = async (cmd, args) => {
+      if (cmd === 'read_opened_document' && args.path === '/synthetic/样本.md') {
+        return Uint8Array.from([0xd6, 0xd0, 0xce, 0xc4]).buffer;
+      }
+      return original(cmd, args);
+    };
+  });
+  await page.locator('.tabbar-tab[aria-selected="true"]').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '重新载入' }).click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('message'))).toContain('编码');
+  await expect(editor).toHaveText('原稿');
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('本地补充');
+  await page.waitForTimeout(1500);
+  expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+});
+
 test('外部文件变成当前编码无法解码的字节时保留原稿并阻止自动保存', async ({ page }) => {
   await openDocument(page, '原稿', { autoSave: true, diskContent: '原稿' });
   const editor = page.locator('.cm-content');

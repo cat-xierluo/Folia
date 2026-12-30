@@ -1396,6 +1396,8 @@ export function AppLayout() {
     // 手动入口只对干净且路径有效的文件显示，避免静默丢弃未保存修改。
     if (!tab?.file.path || tab.file.dirty || tab.pathInvalid) return;
     const version = externalVersions.current.get(tab.file.path);
+    // 读盘期间可能发生编辑；先要求自动保存核对磁盘，不能等待失败回执。
+    guardTabs([tab], 'verify');
     try {
       const { openPath } = await import('../services/fileService');
       const opened = await openPath(tab.file.path, settings.defaultEncoding);
@@ -1406,6 +1408,14 @@ export function AppLayout() {
       }
       replaceFileIfUnchanged(tabId, tab.file, opened);
     } catch (error) {
+      if (error instanceof Error && error.name === 'InvalidDocumentEncodingError'
+        && externalVersions.current.get(tab.file.path) === version) {
+        const current = sessionTabsRef.current.find((item) => item.id === tabId && item.file.path === tab.file.path);
+        // 编辑可改变 file 引用；保存或重新载入已改变基线时不能套用旧错误。
+        if (current && (current.file === tab.file || (current.file.dirty
+          && current.file.lastSavedContent === tab.file.lastSavedContent
+          && current.file.diskBaseline === tab.file.diskBaseline))) guardTabs([current]);
+      }
       console.warn('[Folia] 手动重新加载失败:', error);
       void notifyIoError('open', error);
     }
