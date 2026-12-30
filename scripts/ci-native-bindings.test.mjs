@@ -82,39 +82,71 @@ test('锁定条目缺失或与父包不一致时拒绝安装', () => {
 
 import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
-test('安装后核验拒绝版本漂移与原生装载失败', () => {
-  const dir = mkdtempSync(join(process.cwd(), '.ci-binding-test-'));
-  try {
-    mkdirSync(join(dir, 'scripts'));
-    cpSync('scripts/ci-native-bindings.mjs', join(dir, 'scripts/ci-native-bindings.mjs'));
-    const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
-    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
-    const specs = lockedSpecs(lock);
-    for (const [parent, name] of [['rolldown', '@rolldown/binding-linux-x64-gnu'], ['lightningcss', 'lightningcss-linux-x64-gnu']]) {
-      const version = lock.packages[`node_modules/${name}`].version;
-      for (const [pkg, json, code] of [
-        [parent, { version, optionalDependencies: { [name]: version }, main: 'index.js' }, parent === 'lightningcss' ? 'exports.transform = () => ({});' : 'module.exports = {};'],
-        [name, { version, main: 'index.js' }, 'module.exports = {};'],
-      ]) {
-        const path = join(dir, 'node_modules', pkg);
-        mkdirSync(path, { recursive: true });
-        writeFileSync(join(path, 'package.json'), JSON.stringify(json));
-        writeFileSync(join(path, 'index.js'), code);
+for (const mode of ['verify', 'verify-host']) {
+  test(`${mode} 安装后核验拒绝版本漂移与原生装载失败`, () => {
+    const selectedBindings = mode === 'verify-host'
+      ? hostBindings(process.platform, process.arch)
+      : hostBindings('linux', 'x64');
+    const dir = mkdtempSync(join(tmpdir(), 'folia-ci-binding-test-'));
+    try {
+      mkdirSync(join(dir, 'scripts'));
+      cpSync('scripts/ci-native-bindings.mjs', join(dir, 'scripts/ci-native-bindings.mjs'));
+      const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+      writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+      const specs = lockedSpecs(lock, selectedBindings);
+      for (const [parent, name] of selectedBindings) {
+        const version = lock.packages[`node_modules/${name}`].version;
+        for (const [pkg, json, code] of [
+          [parent, { version, optionalDependencies: { [name]: version }, main: 'index.js' }, parent === 'lightningcss' ? 'exports.transform = () => ({});' : 'module.exports = {};'],
+          [name, { version, main: 'index.js' }, 'module.exports = {};'],
+        ]) {
+          const path = join(dir, 'node_modules', pkg);
+          mkdirSync(path, { recursive: true });
+          writeFileSync(join(path, 'package.json'), JSON.stringify(json));
+          writeFileSync(join(path, 'index.js'), code);
+        }
       }
+      const args = mode === 'verify-host' ? [mode] : [mode, ...specs];
+      const run = (cliArgs = args) => spawnSync(process.execPath, ['scripts/ci-native-bindings.mjs', ...cliArgs], {
+        cwd: dir, encoding: 'utf8', timeout: 10_000,
+      });
+      const success = run();
+      assert.equal(success.status, 0, success.stderr);
+      for (const [, name] of selectedBindings) assert.ok(success.stdout.includes(name));
+
+      const [parent, name] = selectedBindings[1];
+      const invalidArgs = mode === 'verify-host' ? [mode, ...specs] : [mode, specs[0], `${name}@0.0.0`];
+      const invalid = run(invalidArgs);
+      assert.equal(invalid.status, 1, invalid.stderr);
+      assert.match(invalid.stderr, /绑定版本与安装前 lockfile 不一致/);
+
+      const parentJson = join(dir, 'node_modules', parent, 'package.json');
+      const parentManifest = readFileSync(parentJson, 'utf8');
+      const versionDrift = JSON.parse(parentManifest);
+      versionDrift.optionalDependencies[name] = '0.0.0';
+      writeFileSync(parentJson, JSON.stringify(versionDrift));
+      const parentMismatch = run();
+      assert.equal(parentMismatch.status, 1, parentMismatch.stderr);
+      assert.match(parentMismatch.stderr, /已安装的 .* 版本不一致/);
+      writeFileSync(parentJson, parentManifest);
+
+      const bindingJson = join(dir, 'node_modules', name, 'package.json');
+      const bindingManifest = readFileSync(bindingJson, 'utf8');
+      writeFileSync(bindingJson, JSON.stringify({ version: '0.0.0', main: 'index.js' }));
+      const bindingMismatch = run();
+      assert.equal(bindingMismatch.status, 1, bindingMismatch.stderr);
+      assert.match(bindingMismatch.stderr, /已安装的 .* 版本不一致/);
+      writeFileSync(bindingJson, bindingManifest);
+
+      writeFileSync(join(dir, 'node_modules', name, 'index.js'), 'throw new Error("synthetic load failure");');
+      const loadFailure = run();
+      assert.equal(loadFailure.status, 1, loadFailure.stderr);
+      assert.match(loadFailure.stderr, /synthetic load failure/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    const run = (args) => spawnSync(process.execPath, ['scripts/ci-native-bindings.mjs', ...args], { cwd: dir, encoding: 'utf8' });
-    assert.equal(run(['verify', ...specs]).status, 0);
-    assert.equal(run(['verify', ...specs.slice(0, 1), 'lightningcss-linux-x64-gnu@0.0.0']).status, 1);
-    const bindingJson = join(dir, 'node_modules/lightningcss-linux-x64-gnu/package.json');
-    writeFileSync(bindingJson, JSON.stringify({ version: '0.0.0', main: 'index.js' }));
-    assert.equal(run(['verify', ...specs]).status, 1);
-    writeFileSync(bindingJson, JSON.stringify({ version: lock.packages['node_modules/lightningcss-linux-x64-gnu'].version, main: 'index.js' }));
-    writeFileSync(join(dir, 'node_modules/lightningcss-linux-x64-gnu/index.js'), 'throw new Error("synthetic load failure");');
-    assert.match(run(['verify', ...specs]).stderr, /synthetic load failure/);
-    assert.equal(run(['verify', ...specs]).status, 1);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  });
+}
