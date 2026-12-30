@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -17,6 +17,41 @@ describe('Tauri capabilities', () => {
       'core:window:allow-start-dragging',
       'core:window:allow-toggle-maximize',
     ]));
+  });
+
+  it('keeps the native macOS shell icon catalog alongside the legacy icon', () => {
+    const tauriRoot = join(process.cwd(), 'src-tauri');
+    const base = JSON.parse(readFileSync(join(tauriRoot, 'tauri.conf.json'), 'utf8')) as { bundle: { icon: string[] } };
+    const macos = JSON.parse(readFileSync(join(tauriRoot, 'tauri.macos.conf.json'), 'utf8')) as { bundle: { icon: string[] } };
+    const catalog = 'icons/macos/Assets.car';
+
+    expect(base.bundle.icon).toContain('icons/icon.icns');
+    expect(base.bundle.icon).not.toContain(catalog);
+    expect(macos.bundle.icon).toEqual([...base.bundle.icon, catalog]);
+    for (const icon of macos.bundle.icon) {
+      expect(existsSync(join(tauriRoot, icon))).toBe(true);
+    }
+
+    const iconSource = join(tauriRoot, 'icons/macos/Icon.icon');
+    const definition = JSON.parse(readFileSync(join(iconSource, 'icon.json'), 'utf8')) as {
+      'supported-platforms': { squares: string[] };
+      groups: Array<{ layers: Array<{ 'image-name': string }> }>;
+    };
+    expect(definition['supported-platforms'].squares).toContain('macOS');
+    expect(definition.groups.flatMap((group) =>
+      group.layers.map((layer) => layer['image-name']),
+    )).toEqual(['Folia.png']);
+    expect(existsSync(join(iconSource, 'Assets/Folia.png'))).toBe(true);
+  });
+
+  it('uses the same centered macOS traffic-light inset for main and detached windows', () => {
+    const config = JSON.parse(readFileSync(join(process.cwd(), 'src-tauri/tauri.conf.json'), 'utf8')) as {
+      app: { windows: Array<{ trafficLightPosition: { x: number; y: number } }> };
+    };
+    const position = config.app.windows[0].trafficLightPosition;
+    expect(position).toEqual({ x: 16, y: 24 });
+    const native = readFileSync(join(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
+    expect(native).toContain(`.traffic_light_position(LogicalPosition::new(${position.x}.0, ${position.y}.0))`);
   });
 
   it('ISS-201 契约：fs 插件面整体退场，持久 IO 只走自定义命令', () => {
