@@ -509,6 +509,107 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     expect(container.querySelector('img')?.getAttribute('src')).toBe('./photo.png');
   });
 
+  it('skips obsolete queued images when switching ordinary documents', async () => {
+    const reads: string[] = [];
+    const complete: Array<() => void> = [];
+    const { resolveLocalImages: resolve } = await importFresh(async (path) => {
+      reads.push(path);
+      if (path.includes('/old/') && complete.length < 4) {
+        await new Promise<void>((finish) => complete.push(finish));
+      }
+      return mockReadMediaAsDataUrl(path);
+    });
+    const container = createContainerWithImages(Array.from({ length: 12 }, (_, i) => ({ src: `./img-${i}.png` })));
+    const old = resolve(container, '/case/old/doc.md');
+    expect(complete).toHaveLength(4);
+    container.innerHTML = '<img src="./current.png">';
+    const current = resolve(container, '/case/new/doc.md');
+    complete.forEach((finish) => finish());
+    await Promise.all([old, current]);
+    expect(reads.indexOf('/case/new/current.png')).toBeLessThanOrEqual(4);
+    expect(reads).toHaveLength(5);
+    expect(container.querySelector('img')?.getAttribute('src')).toContain('data:image/png');
+  });
+
+  it('retains a queued shared path for a valid consumer and skips changed attributes', async () => {
+    const reads: string[] = [];
+    const complete: Array<() => void> = [];
+    const { resolveLocalImages: resolve } = await importFresh(async (path) => {
+      reads.push(path);
+      if (path.includes('/block-')) await new Promise<void>((finish) => complete.push(finish));
+      return mockReadMediaAsDataUrl(path);
+    });
+    const first = createContainerWithImages([
+      ...Array.from({ length: 4 }, (_, i) => ({ src: `./block-${i}.png` })),
+      { src: './shared.png' }, { src: './changed.png' },
+    ]);
+    const second = createContainerWithImages([{ src: './shared.png' }]);
+    const a = resolve(first, '/case/doc.md');
+    const b = resolve(second, '/case/doc.md');
+    first.querySelectorAll('img')[4].remove();
+    first.querySelectorAll('img')[4].setAttribute('src', './replacement.png');
+    complete.forEach((finish) => finish());
+    await Promise.all([a, b]);
+    expect(reads.filter((path) => path.endsWith('/shared.png'))).toHaveLength(1);
+    expect(reads.some((path) => path.endsWith('/changed.png'))).toBe(false);
+    expect(second.querySelector('img')?.getAttribute('src')).toContain('data:image/png');
+    expect(first.querySelectorAll('img')[4].getAttribute('src')).toBe('./replacement.png');
+  });
+
+  it('does not negative-cache canceled queued reads and releases slots after failures', async () => {
+    const reads: string[] = [];
+    const complete: Array<() => void> = [];
+    const { resolveLocalImages: resolve } = await importFresh(async (path) => {
+      reads.push(path);
+      if (path.includes('/block-')) {
+        await new Promise<void>((finish) => complete.push(finish));
+        throw new Error('synthetic failure');
+      }
+      return mockReadMediaAsDataUrl(path);
+    });
+    const old = createContainerWithImages([
+      ...Array.from({ length: 4 }, (_, i) => ({ src: `./block-${i}.png` })),
+      { src: './retry.png' },
+    ]);
+    const first = resolve(old, '/case/doc.md');
+    old.querySelectorAll('img')[4].remove();
+    complete.forEach((finish) => finish());
+    await first;
+    expect(reads).toHaveLength(4);
+    const current = createContainerWithImages([{ src: './retry.png' }]);
+    await resolve(current, '/case/doc.md');
+    expect(reads.filter((path) => path.endsWith('/retry.png'))).toHaveLength(1);
+    expect(current.querySelector('img')?.getAttribute('src')).toContain('data:image/png');
+  });
+
+  it('skips queued srcset and CSS reads when their source changes', async () => {
+    const reads: string[] = [];
+    const complete: Array<() => void> = [];
+    const { resolveLocalImages: resolve } = await importFresh(async (path) => {
+      reads.push(path);
+      if (path.includes('/block-')) await new Promise<void>((finish) => complete.push(finish));
+      return mockReadMediaAsDataUrl(path);
+    });
+    const container = createContainerWithImages(Array.from({ length: 4 }, (_, i) => ({ src: `./block-${i}.png` })));
+    const image = document.createElement('img');
+    image.setAttribute('srcset', './set.png 1x');
+    const div = document.createElement('div');
+    div.setAttribute('style', 'background: url(./inline.png)');
+    const style = document.createElement('style');
+    style.textContent = '.x { background: url(./block.png) }';
+    container.append(image, div, style);
+    const pass = resolve(container, '/case/doc.md');
+    image.setAttribute('srcset', './new.png 1x');
+    div.setAttribute('style', 'color: red');
+    style.textContent = '.x { color: red }';
+    complete.forEach((finish) => finish());
+    await pass;
+    expect(reads).toHaveLength(4);
+    expect(image.getAttribute('srcset')).toBe('./new.png 1x');
+    expect(div.getAttribute('style')).toBe('color: red');
+    expect(style.textContent).toBe('.x { color: red }');
+  });
+
   it('releases native read slots on failure and resolves queued siblings', async () => {
     let active = 0;
     let maxActive = 0;

@@ -75,13 +75,15 @@ let activeMediaReads = 0;
 const mediaReadWaiters = new Set<() => void>();
 
 /** 大量不同资源同时出现时，最多发起四个原生读盘；同路径仍由 in-flight 表合并。 */
-async function invokeMediaRead(path: string): Promise<string> {
+async function invokeMediaRead(path: string, hasConsumer: () => boolean): Promise<string | null> {
   if (activeMediaReads < MAX_ACTIVE_MEDIA_READS) {
     activeMediaReads++;
   } else {
     await new Promise<void>((resume) => mediaReadWaiters.add(resume));
   }
   try {
+    // 等待期间 DOM 或文档可能已经替换；只撤销尚未开始且没有有效消费者的读取。
+    if (!hasConsumer()) return null;
     return await invoke<string>('read_media_as_data_url', { path });
   } finally {
     const next = mediaReadWaiters.values().next().value;
@@ -95,7 +97,8 @@ async function invokeMediaRead(path: string): Promise<string> {
 }
 // 并发去重：同一容器内多张相同 src 的 img 会在缓存写入前并发到达，
 // in-flight 表把同路径请求合并为一次 IPC。
-const inflightMedia = new Map<string, Promise<string | null>>();
+type MediaConsumer = () => boolean;
+const inflightMedia = new Map<string, { request: Promise<string | null>; consumers: Set<MediaConsumer> }>();
 // 负缓存：命令失败的 path → failedAt(ms)。编辑器高频输入路径下每次
 // sanitize 都会触发 resolveLocalImages，一个 404 / 超限 / 不支持的图
 // 若每次都重新 invoke 会反复空读盘；TTL 窗口内直接短路，过期后自然
@@ -103,11 +106,14 @@ const inflightMedia = new Map<string, Promise<string | null>>();
 const negativeCache = new Map<string, number>();
 const NEGATIVE_CACHE_TTL_MS = 30_000;
 
-async function readMediaAsDataUrl(absolutePath: string): Promise<string | null> {
+async function readMediaAsDataUrl(absolutePath: string, isCurrent: MediaConsumer): Promise<string | null> {
   const cached = dataUrlCache.get(absolutePath);
   if (cached !== undefined) return cached;
   const pending = inflightMedia.get(absolutePath);
-  if (pending) return pending;
+  if (pending) {
+    pending.consumers.add(isCurrent);
+    return pending.request;
+  }
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
     // 纯 Web 环境（vite dev / 测试）没有 Tauri runtime，媒体通路不可用。
     // 逐次 O(1) 属性探测而非进程级 latch：Tauri 环境永不命中，Web 环境
@@ -118,9 +124,18 @@ async function readMediaAsDataUrl(absolutePath: string): Promise<string | null> 
   if (failedAt !== undefined && Date.now() - failedAt < NEGATIVE_CACHE_TTL_MS) {
     return null;
   }
+  const consumers = new Set<MediaConsumer>([isCurrent]);
   const request = (async () => {
     try {
-      const dataUrl = await invokeMediaRead(absolutePath);
+      const dataUrl = await invokeMediaRead(absolutePath, () => {
+        const valid = [...consumers].some((consumer) => consumer());
+        // 撤销后立即允许同一路径的新消费者建立新请求，不等待旧 Promise 清理。
+        if (!valid && inflightMedia.get(absolutePath)?.consumers === consumers) {
+          inflightMedia.delete(absolutePath);
+        }
+        return valid;
+      });
+      if (dataUrl === null) return null; // 取消不是读取失败，不写入负缓存。
       dataUrlCache.set(absolutePath, dataUrl);
       negativeCache.delete(absolutePath);
       return dataUrl;
@@ -133,11 +148,11 @@ async function readMediaAsDataUrl(absolutePath: string): Promise<string | null> 
       return null;
     }
   })();
-  inflightMedia.set(absolutePath, request);
+  inflightMedia.set(absolutePath, { request, consumers });
   try {
     return await request;
   } finally {
-    inflightMedia.delete(absolutePath);
+    if (inflightMedia.get(absolutePath)?.consumers === consumers) inflightMedia.delete(absolutePath);
   }
 }
 
@@ -165,11 +180,11 @@ function isExternalOrDataUrl(rawSrc: string): boolean {
 }
 
 /** Resolve a single relative URL to a data URL, or `null` if it must be left as-is. */
-async function resolveSingleUrl(rawSrc: string, filePath: string): Promise<string | null> {
+async function resolveSingleUrl(rawSrc: string, filePath: string, isCurrent: MediaConsumer): Promise<string | null> {
   if (isExternalOrDataUrl(rawSrc)) return null;
   const absolutePath = resolveLocalResourcePath(filePath, rawSrc);
   if (!absolutePath) return null;
-  return readMediaAsDataUrl(absolutePath);
+  return readMediaAsDataUrl(absolutePath, isCurrent);
 }
 
 /**
@@ -219,7 +234,7 @@ function splitSrcsetCandidates(raw: string): string[] {
 
 
 /** Resolve every candidate URL inside a `srcset` attribute (`./a.webp 1x, ./b.webp 2x`). */
-async function resolveSrcset(raw: string, filePath: string): Promise<string> {
+async function resolveSrcset(raw: string, filePath: string, isCurrent: MediaConsumer): Promise<string> {
   let changed = false;
   const candidates = await Promise.all(
     splitSrcsetCandidates(raw).map(async (candidate) => {
@@ -235,7 +250,7 @@ async function resolveSrcset(raw: string, filePath: string): Promise<string> {
         urlPart = trimmed.slice(0, lastSpace);
         descriptor = trimmed.slice(lastSpace + 1);
       }
-      const resolved = await resolveSingleUrl(urlPart, filePath);
+      const resolved = await resolveSingleUrl(urlPart, filePath, isCurrent);
       if (resolved === null) return trimmed; // external / traversal-protected — keep original
       changed = true;
       return descriptor ? `${resolved} ${descriptor}` : resolved;
@@ -245,10 +260,10 @@ async function resolveSrcset(raw: string, filePath: string): Promise<string> {
 }
 
 /** Resolve relative `url(...)` references inside CSS (inline `style` or `<style>` text). */
-async function resolveCssUrls(text: string, filePath: string): Promise<string> {
+async function resolveCssUrls(text: string, filePath: string, isCurrent: MediaConsumer): Promise<string> {
   const replacements = await Promise.all(
     Array.from(text.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g)).map(async (match) => {
-      const resolved = await resolveSingleUrl(match[2], filePath);
+      const resolved = await resolveSingleUrl(match[2], filePath, isCurrent);
       return resolved === null ? null : { full: match[0], resolved };
     }),
   );
@@ -316,7 +331,8 @@ export async function resolveLocalImages(
       const raw = original ?? (selector === 'img' ? getVditorIrImageMarkerSource(el) : null);
       if (!raw) return;
       singleAttrTasks.push(
-        resolveSingleUrl(raw, filePath).then((resolved) => {
+        resolveSingleUrl(raw, filePath, () => stillCurrent() && el.getAttribute(attr) === original &&
+          (original !== null || getVditorIrImageMarkerSource(el) === raw)).then((resolved) => {
           if (resolved !== null && stillCurrent() && el.getAttribute(attr) === original &&
               (original !== null || getVditorIrImageMarkerSource(el) === raw)) {
             el.setAttribute(attr, resolved);
@@ -332,7 +348,7 @@ export async function resolveLocalImages(
     const raw = el.getAttribute('srcset');
     if (!raw) return;
     srcsetTasks.push(
-      resolveSrcset(raw, filePath).then((resolved) => {
+      resolveSrcset(raw, filePath, () => stillCurrent() && el.getAttribute('srcset') === raw).then((resolved) => {
         if (resolved !== raw && stillCurrent() && el.getAttribute('srcset') === raw) {
           el.setAttribute('srcset', resolved);
         }
@@ -346,7 +362,7 @@ export async function resolveLocalImages(
     const style = el.getAttribute('style');
     if (!style || !style.includes('url(')) return;
     styleTasks.push(
-      resolveCssUrls(style, filePath).then((resolved) => {
+      resolveCssUrls(style, filePath, () => stillCurrent() && el.getAttribute('style') === style).then((resolved) => {
         if (resolved !== style && stillCurrent() && el.getAttribute('style') === style) {
           el.setAttribute('style', resolved);
         }
@@ -360,7 +376,7 @@ export async function resolveLocalImages(
     const text = styleEl.textContent;
     if (!text || !text.includes('url(')) return;
     styleBlockTasks.push(
-      resolveCssUrls(text, filePath).then((resolved) => {
+      resolveCssUrls(text, filePath, () => stillCurrent() && styleEl.textContent === text).then((resolved) => {
         if (resolved !== text && stillCurrent() && styleEl.textContent === text) {
           styleEl.textContent = resolved;
         }
