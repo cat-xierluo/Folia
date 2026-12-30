@@ -174,6 +174,8 @@
 
 **附带发现（环境）**：本机磁盘余量 4.7GB（98%）、`optimize-storage=1`，iCloud 会整批卸载数日前用过的 `node_modules`（采样 72/72 dataless）——导致 iCloud 目录内 `git status` 卡死、vitest forks worker 60s 超时。验证链路已迁至 iCloud 范围外的 clone（`~/code/Folia`）。**建议开发者不要把 Folia 仓库放在「桌面与文稿」同步范围内**。
 
+**后续限额复核（2026-12-29）：** 文档和资源的既有 metadata 预检查保留，并在实际文件读取中强制 limit+1 最大读取量。合法的整文件及恰好达到上限仍成功，超限不提交部分内容。ISS-218 的空读保护和已明确允许的普通非空短读/监听重读机制不变；本改动不宣称消除路径竞态或所有文件同步问题。
+
 ### [DEC-144] - 2026-09-07 - Word 导出二进制 IPC 必须保留 JSON 兼容通道（ISS-219，PR #167；原登记 ISS-218/DEC-143，因与 PR #169 撞号改号）
 
 **背景**：ISS-215 为降低大 DOCX 的 IPC 内存峰值，将 `write_binary_export` 从 JSON `{ path, bytes }` 改成 raw body + 路径 header。该路径仅做了纯函数单测，真机明确标为 `NOT_VERIFIED`。用户在 macOS 已发布应用中首次实测即收到 `InvokeBody::Json`，Rust 端因“一律拒绝 JSON”中断导出。

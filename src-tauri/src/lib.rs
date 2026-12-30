@@ -3,6 +3,7 @@ mod window_state;
 use std::{
   borrow::Cow,
   collections::{HashMap, HashSet},
+  io::Read,
   path::{Path, PathBuf},
   sync::{Arc, Mutex},
   time::Instant,
@@ -161,6 +162,39 @@ fn is_managed_asset_extension(file_name: &str) -> bool {
   }
 }
 
+/// A preliminary path stat avoids opening known invalid files, but a normal
+/// file can grow while it is being read (for example, during synchronization).
+/// Bound the actual reader independently of its metadata.
+#[derive(Debug)]
+enum BoundedReadError {
+  Io(std::io::Error),
+  NotRegularFile,
+  TooLarge(u64),
+}
+
+fn read_bounded_bytes(reader: impl Read, limit: u64) -> Result<Vec<u8>, BoundedReadError> {
+  let mut bytes = Vec::new();
+  // Read one sentinel byte beyond the permitted length to distinguish an exact
+  // limit from a larger file. Never return a truncated successful document.
+  reader.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(BoundedReadError::Io)?;
+  if bytes.len() as u64 > limit {
+    return Err(BoundedReadError::TooLarge(bytes.len() as u64));
+  }
+  Ok(bytes)
+}
+
+fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, BoundedReadError> {
+  let file = std::fs::File::open(path).map_err(BoundedReadError::Io)?;
+  let metadata = file.metadata().map_err(BoundedReadError::Io)?;
+  if !metadata.is_file() {
+    return Err(BoundedReadError::NotRegularFile);
+  }
+  if metadata.len() > limit {
+    return Err(BoundedReadError::TooLarge(metadata.len()));
+  }
+  read_bounded_bytes(file, limit)
+}
+
 /// 校验、限额并读取受支持文档的全部字节。返回 `Vec<u8>` 以便单测断言内容；
 /// `read_opened_document` 命令再将其包成原始字节 [`tauri::ipc::Response`]，
 /// 避免 `Vec<u8>` 被序列化成 JSON 数字数组导致的 IPC 内存膨胀。
@@ -199,8 +233,14 @@ fn read_opened_document_bytes(path: &Path) -> Result<Vec<u8>, String> {
     ));
   }
 
-  std::fs::read(&canonical)
-    .map_err(|error| format!("failed to read document: {error}"))
+  read_bounded_file(&canonical, MAX_OPENED_DOCUMENT_BYTES)
+    .map_err(|error| match error {
+      BoundedReadError::Io(error) => format!("failed to read document: {error}"),
+      BoundedReadError::NotRegularFile => "document must be a regular file".into(),
+      BoundedReadError::TooLarge(size) => format!(
+        "file too large: at least {size} bytes exceeds the {MAX_OPENED_DOCUMENT_BYTES} byte limit"
+      ),
+    })
     .and_then(|bytes| ensure_read_back_complete(bytes.len(), metadata.len()).map(|()| bytes))
 }
 
@@ -706,8 +746,14 @@ fn read_media_as_data_url(path: String) -> Result<String, String> {
     ));
   }
 
-  let bytes = std::fs::read(&canonical)
-    .map_err(|error| format!("failed to read media file: {error}"))?;
+  let bytes = read_bounded_file(&canonical, MAX_MEDIA_BYTES)
+    .map_err(|error| match error {
+      BoundedReadError::Io(error) => format!("failed to read media file: {error}"),
+      BoundedReadError::NotRegularFile => "media must be a regular file".into(),
+      BoundedReadError::TooLarge(size) => format!(
+        "media file exceeds the {MAX_MEDIA_BYTES}-byte limit: at least {size} bytes ({path})"
+      ),
+    })?;
   use base64::Engine as _;
   Ok(format!(
     "data:{mime};base64,{}",
@@ -759,8 +805,14 @@ fn read_presentation_resource(path: String) -> Result<tauri::ipc::Response, Stri
     ));
   }
 
-  let bytes = std::fs::read(&canonical)
-    .map_err(|error| format!("failed to read resource file: {error}"))?;
+  let bytes = read_bounded_file(&canonical, MAX_MEDIA_BYTES)
+    .map_err(|error| match error {
+      BoundedReadError::Io(error) => format!("failed to read resource file: {error}"),
+      BoundedReadError::NotRegularFile => "resource must be a regular file".into(),
+      BoundedReadError::TooLarge(size) => format!(
+        "resource file exceeds the {MAX_MEDIA_BYTES}-byte limit: at least {size} bytes ({path})"
+      ),
+    })?;
   Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1661,6 +1713,60 @@ mod tests {
 
     assert!(error.contains("unsupported document type"));
     let _ = std::fs::remove_file(path);
+  }
+
+  #[test]
+  fn bounded_reader_preserves_empty_and_exact_limit_bytes() {
+    assert_eq!(read_bounded_bytes(std::io::Cursor::new(b""), 4).unwrap(), b"");
+    assert_eq!(read_bounded_bytes(std::io::Cursor::new(b"ab"), 4).unwrap(), b"ab");
+    assert_eq!(read_bounded_bytes(std::io::Cursor::new(b"abcd"), 4).unwrap(), b"abcd");
+  }
+
+  #[test]
+  fn bounded_reader_stops_at_one_sentinel_byte_and_rejects_oversize() {
+    let mut reader = std::io::Cursor::new(b"abcdefgh");
+    assert!(matches!(read_bounded_bytes(&mut reader, 4), Err(BoundedReadError::TooLarge(5))));
+    assert_eq!(reader.position(), 5);
+  }
+
+  #[test]
+  fn bounded_reader_preserves_io_errors() {
+    struct Unavailable;
+    impl Read for Unavailable {
+      fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unavailable"))
+      }
+    }
+    assert!(matches!(read_bounded_bytes(Unavailable, 4), Err(BoundedReadError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied));
+  }
+
+  #[test]
+  fn bounded_file_rechecks_size_after_an_ordinary_file_grows() {
+    let path = temp_path("growing.md");
+    std::fs::write(&path, b"abcd").unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4);
+    std::fs::write(&path, b"abcdefgh").unwrap();
+    let result = read_bounded_file(&path, 4);
+    let _ = std::fs::remove_file(&path);
+    assert!(matches!(result, Err(BoundedReadError::TooLarge(8))));
+  }
+
+  #[test]
+  fn presentation_resource_preserves_size_boundary() {
+    use tauri::ipc::{IpcResponse, InvokeResponseBody};
+    let dir = media_test_dir("presentation-size-boundary");
+    let path = dir.join("media.png");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(MAX_MEDIA_BYTES).unwrap();
+    drop(file);
+    let result = read_presentation_resource(path.to_string_lossy().into_owned()).unwrap().body().unwrap();
+    assert!(matches!(result, InvokeResponseBody::Raw(bytes) if bytes.len() == MAX_MEDIA_BYTES as usize));
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(MAX_MEDIA_BYTES + 1).unwrap();
+    drop(file);
+    let error = read_presentation_resource(path.to_string_lossy().into_owned()).err().expect("oversized resource must fail");
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(error.contains("byte limit"));
   }
 
   #[test]
