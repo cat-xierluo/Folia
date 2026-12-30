@@ -556,6 +556,36 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     expect(first.querySelectorAll('img')[4].getAttribute('src')).toBe('./replacement.png');
   });
 
+  it('skips queued consumers from an unmounted pane and preserves a shared live consumer', async () => {
+    const reads: string[] = [];
+    const complete: Array<() => void> = [];
+    const { resolveLocalImages: resolve } = await importFresh(async (path) => {
+      reads.push(path);
+      if (path.includes('/block-')) await new Promise<void>((finish) => complete.push(finish));
+      return mockReadMediaAsDataUrl(path);
+    });
+    const old = createContainerWithImages([
+      ...Array.from({ length: 4 }, (_, index) => ({ src: './block-' + index + '.png' })),
+      { src: './obsolete.png' }, { src: './shared.png' },
+    ]);
+    const live = createContainerWithImages([{ src: './shared.png' }, { src: './current.png' }]);
+    document.body.append(old, live);
+    try {
+      const a = resolve(old, '/case/pane.md');
+      const b = resolve(live, '/case/pane.md');
+      expect(complete).toHaveLength(4);
+      old.remove();
+      complete.forEach((finish) => finish());
+      await Promise.all([a, b]);
+      expect(reads.some((path) => path.endsWith('/obsolete.png'))).toBe(false);
+      expect(reads.filter((path) => path.endsWith('/shared.png'))).toHaveLength(1);
+      expect([...live.querySelectorAll('img')].every((image) => image.getAttribute('src')?.startsWith('data:image/png'))).toBe(true);
+    } finally {
+      old.remove();
+      live.remove();
+    }
+  });
+
   it('does not negative-cache canceled queued reads and releases slots after failures', async () => {
     const reads: string[] = [];
     const complete: Array<() => void> = [];

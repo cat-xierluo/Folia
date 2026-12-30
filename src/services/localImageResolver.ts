@@ -303,6 +303,9 @@ export async function resolveLocalImages(
   latestMediaPass.set(container, pass);
   if (!filePath) return;
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+  // Detached scratch containers are valid render targets. A mounted pane that
+  // leaves the document, however, no longer needs its queued reads.
+  const mountedAtStart = container.isConnected;
 
   function claim(element: Element, property: string): () => boolean {
     let targets = latestMediaTarget.get(element);
@@ -312,7 +315,8 @@ export async function resolveLocalImages(
     }
     targets.set(property, pass);
     return () => latestMediaPass.get(container) === pass &&
-      latestMediaTarget.get(element)?.get(property) === pass && container.contains(element);
+      latestMediaTarget.get(element)?.get(property) === pass && container.contains(element) &&
+      (!mountedAtStart || container.isConnected);
   }
 
   // Single-attribute media sources. Query all img nodes because Vditor's
