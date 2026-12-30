@@ -32,15 +32,19 @@
 
 ### v0.8.9 整体验收与发布（2026-12-30）
 
-- **来源与范围** 用户要求在合并 #236–#247 后对主干再做整体验收，无问题后发布新版本。公开最新版本 v0.8.8，v0.8.9 尚无远端 tag 或正式 Release，沿用已同步的版本号。
+- **来源与范围** 用户要求在合并 #236–#247 后对主干再做整体验收，无问题后发布新版本。发版准备开始时，公开最新版本为 v0.8.8，v0.8.9 尚无远端 tag 或正式 Release，因此沿用已同步的 0.8.9 版本号。
 - **基准** `4d785c3600d024779b4c99eeffbb7dbcc36a9f85`。十二项审计 PR 均已合并，主干 CI 52717963264 三项通过；针对组合调用链进行独立审查及可执行回归。
 - **发现并处理** 发布 workflow 原用 pnpm 安装，仓库实际锁文件为 npm package-lock。改为 npm ci，并在构建宿主核对锁定的原生模块版本和实际装载，同时保留已验证的 Draft 发布及 updater 签名流程。发布准备 PR 增加 Windows 锁定依赖和前端构建预检。
 - **本地验收** 初始主干综合代码复审覆盖文档完整性及媒体与导出，均无阻塞；发布依赖锁定问题由本候选修正。前端 90 文件 1211 项、Rust 111 项、严格 lint、typecheck、生产 build 通过。macOS 干净离线 npm ci、两组实际原生绑定装载、Tauri CLI 版本及生产构建通过；发布与绑定脚本 7 项测试通过。六处版本均为 0.8.9，公开 tag v0.8.8 的 updater 公钥和更新地址保持一致。
 - [x] 整合后本地构建、前端/Rust 全量测试与受控生产入口回归。隔离 Chromium 的生产入口首轮 165/166 通过，剩余设置页测试的拦截规则仅匹配开发模块，修复为同时匹配生产分包并有界等待后，开发和生产入口单独复验均通过。每项生产用例均取得通过证据；未重新运行整套浏览器测试。
 - [x] 离屏非持久 WKWebView 加载合并版生产入口，以模拟 Tauri 调用交错导出两份 DOCX，实际解包逐件核对 PNG 字节、正文和缺失图片占位符，通过。更新清单三个目标及缺失目标拒绝通过合成夹具验证。
-- [ ] 候选最终独立复审及 Windows 发布依赖预检。原生播放与实际安装、升级需另行实测，遵守后台验收边界。
-- [ ] 发版准备 PR 的 CI、合并提交和版本校验通过后创建唯一正式 tag，核对三平台 Draft 安装包、更新清单及标准签名。
-- [ ] 确认公开 Release 及下载更新地址，记录实际验收范围及未实测项。
+- [x] 候选最终独立复审 APPROVE，Windows 发布依赖预检通过。准备 PR [#248](https://github.com/cat-xierluo/Folia/pull/248) 的四项 [CI](https://github.com/cat-xierluo/Folia/actions/runs/52730684025) 成功；合并提交 `c7254a53f0459b4c7caea6a2003671d3cd92464d` 的文件树与审查候选相同，主干三项 [CI](https://github.com/cat-xierluo/Folia/actions/runs/52732297458) 成功，Windows 预检按条件跳过。六处版本和既有 updater 配置复核通过。
+- **后续覆盖项** 独立终审提出两个 P3：对发布实际入口 `verify-host` 的版本漂移和模块装载失败追加直接回归；常规 CI 加入生产入口的设置分包回归。本次两个入口的设置用例均已实测通过。原生播放与实际安装、升级另行实测，遵守后台验收边界。
+- [x] 发版准备 PR 的 CI、合并提交和版本校验通过后创建唯一正式 tag，三平台 Draft 安装包、更新清单及标准签名核验通过。
+- [x] 已确认公开 Release 和下载更新地址，验收范围及未实测项如下。
+- **发布回执（2026-12-30）** [Folia v0.8.9](https://github.com/cat-xierluo/Folia/releases/tag/v0.8.9) 于 11:26:03 UTC 正式公开为最新稳定版。Annotated tag 对象 `ecadb9299a1b4fe9647eb4ceea687ef1832ba84f` 指向上述已通过 CI 的主干提交。[Release workflow](https://github.com/cat-xierluo/Folia/actions/runs/52733808156) 三平台构建及清单上传最终四项成功（第 1 次仅 Intel 排队 15 分钟后取消，未运行构建步骤；同标签重试该作业及依赖成功）。
+- **实际产物** 共九项资产，无 MSI；逐一下载、核对字节数与 GitHub SHA-256；Apple Silicon 和 Intel DMG 只读隐藏挂载核对实际应用版本均为 0.8.9、架构分别为 arm64 和 x86_64，Windows x64 NSIS 安装包的文件及产品版本均为 0.8.9，两份 updater `.app` 版本均正确。三平台包使用 v0.8.8 的 updater 公钥通过标准 minisign 验签，分别篡改一字节的反例均失败；清单三个平台 URL 与签名对应正确。公开后匿名 `releases/latest` 返回 v0.8.9，公共 `latest.json` 与完整已验副本逐字节一致，九项地址的匿名 HEAD 最终 HTTP 200。
+- **未实测（NOT_VERIFIED）** macOS/Windows 原生 WebView 播放、原生系统快捷键分发、真实 v0.8.8 应用内更新下载安装及重启链路、Windows 实机界面。macOS Apple Silicon app 为 ad-hoc 签名，Intel app 未签名，两者尚未 Apple 公证。Actions 额度仍为 UNKNOWN。
 
 ### 面板异常隔离复审（2026-12-29）
 
