@@ -10,6 +10,7 @@ async function openDocument(page: Page, content: string, options: {
   dirty?: boolean;
   legacyBaseline?: boolean;
   autoSave?: boolean;
+  autoReloadExternalChanges?: boolean;
   defaultEncoding?: 'UTF-8' | 'GBK' | 'GB18030';
   pauseFirstAsset?: boolean;
   diskContent?: string;
@@ -37,7 +38,7 @@ async function openDocument(page: Page, content: string, options: {
     if (!options.childLabel && !sessionStorage.getItem('seeded')) {
       sessionStorage.setItem('seeded', '1');
       localStorage.setItem('folia-settings', JSON.stringify({
-        autoSave: !!options.autoSave, defaultEncoding: options.defaultEncoding, autoUpdateCheck: false, reopenLastFile: true,
+        autoSave: !!options.autoSave, autoReloadExternalChanges: options.autoReloadExternalChanges, defaultEncoding: options.defaultEncoding, autoUpdateCheck: false, reopenLastFile: true,
       }));
       localStorage.setItem('folia.session.v1', JSON.stringify({
         version: 1, recentFiles: [], activeTabId: 'sample',
@@ -726,6 +727,54 @@ for (const mode of ['新窗口', '会话恢复', '子窗口回收']) {
   });
 }
 
+for (const autoReloadExternalChanges of [true, false]) {
+  test(`普通新打开标签自动保存前核对未通知的外部修改（自动重载=${autoReloadExternalChanges}）`, async ({ page }) => {
+    await openDocument(page, '第一份', { autoSave: true, autoReloadExternalChanges, diskContent: '原稿' });
+    await expect(page.locator('.cm-content')).toHaveText('第一份');
+    await page.getByRole('button', { name: '打开文件', exact: true }).click();
+    await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+    await page.getByRole('button', { name: '源码模式' }).click();
+    const editor = page.locator('.cm-content');
+    await expect(editor).toHaveText('原稿');
+    await expect.poll(() => page.evaluate(() => {
+      const session = JSON.parse(localStorage.getItem('folia.session.v1')!);
+      return session.tabs.find((tab: { id: string }) => tab.id === session.activeTabId)?.autoSaveGuard ?? null;
+    })).toBeNull();
+
+    // A normal external program changes the disk copy without a delivered
+    // watcher event (also relevant with automatic reload disabled).
+    await page.evaluate(() => localStorage.setItem('test-disk:/synthetic/样本.md', '外部新稿'));
+    await editor.click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('本地补充');
+    await page.waitForTimeout(1250);
+    expect(await diskText(page)).toBe('外部新稿');
+    expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+    await expect(editor).toHaveText('原稿本地补充');
+    await expectAutoSaveBlocked(page);
+
+    // Explicit user Save continues to mean deliberate overwrite, not autosave.
+    await page.keyboard.press('Control+s');
+    await expect.poll(() => diskText(page)).toBe('原稿本地补充');
+    await expect(page.getByRole('button', { name: '放弃本地并重载' })).toHaveCount(0);
+  });
+}
+
+test('普通新打开标签的磁盘基线未变时自动保存仍正常写入', async ({ page }) => {
+  await openDocument(page, '第一份', { autoSave: true, diskContent: '原稿' });
+  await expect(page.locator('.cm-content')).toHaveText('第一份');
+  await page.getByRole('button', { name: '打开文件', exact: true }).click();
+  await page.getByRole('button', { name: '源码模式' }).click();
+  const editor = page.locator('.cm-content');
+  await expect(editor).toHaveText('原稿');
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('正常修改');
+  await expect.poll(() => diskText(page)).toBe('原稿正常修改');
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBe('2');
+  await expect(page.getByRole('button', { name: '放弃本地并重载' })).toHaveCount(0);
+});
+
 test('冲突后撤销到保存基线，再次修改通知不能自动放弃当前内容', async ({ page }) => {
   await openDocument(page, '基线', { autoSave: true, diskContent: '基线' });
   const editor = page.locator('.cm-content');
@@ -1045,16 +1094,19 @@ for (const reason of ['外部已修改', '无法读盘']) {
   });
 }
 
-test('恢复的草稿基线与磁盘一致时只核对一次，允许连续自动保存', async ({ page }) => {
+test('恢复草稿基线与磁盘一致时每次实际自动写入各核对一次，闲置不读盘', async ({ page }) => {
   await openDocument(page, '本地编辑', {
     dirty: true, autoSave: true, lastSavedContent: '原稿', diskContent: '原稿',
   });
   await expect.poll(() => diskText(page)).toBe('本地编辑');
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
+  await page.waitForTimeout(900);
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
   await page.locator('.cm-content').click();
   await page.keyboard.press('End');
   await page.keyboard.insertText('再编辑');
   await expect.poll(() => diskText(page)).toBe('本地编辑再编辑');
-  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBe('1');
+  expect(await page.evaluate(() => sessionStorage.getItem('reads'))).toBe('2');
 });
 
 test('源码模式外部重载和关闭标签后不复用旧撤销历史', async ({ page }) => {
