@@ -2034,6 +2034,26 @@ mod tests {
   }
 
   #[test]
+  fn duplicate_entries_merge_window_owners_until_each_window_leaves() {
+    let state = fresh_state();
+    let key = temp_path("duplicate-window-entry.md");
+    push_watcher_for_test(&state, key.clone());
+    let second = WatchEntry {
+      _watcher: notify::recommended_watcher(|_| {}).unwrap(),
+      owners: HashSet::from(["tab-window-a".to_owned()]),
+      last_event: Mutex::new(Instant::now()),
+    };
+    register_watch_entry(&state, key.clone(), second);
+    assert_eq!(state.watchers.lock().unwrap()[&key].owners,
+      HashSet::from(["main".to_owned(), "tab-window-a".to_owned()]));
+
+    release_window_watches(&state, "tab-window-a");
+    assert_eq!(state.watchers.lock().unwrap()[&key].owners, HashSet::from(["main".to_owned()]));
+    release_watch_owner(&state, &key, "main");
+    assert!(state.watchers.lock().unwrap().is_empty());
+  }
+
+  #[test]
   fn unwatch_releases_owner_after_file_has_been_removed() {
     let state = fresh_state();
     let path = temp_path("deleted-watch.md");
