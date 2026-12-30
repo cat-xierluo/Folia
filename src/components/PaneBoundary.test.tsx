@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lazyPane } from './lazyPane';
 import { PaneBoundary } from './PaneBoundary';
+import { PaneReloadRequired } from './paneReload';
 
 describe('面板局部恢复', () => {
   let host: HTMLDivElement;
@@ -11,11 +12,14 @@ describe('面板局部恢复', () => {
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     host = document.createElement('div');
+    // 焦点断言需要元素在文档内。
+    document.body.appendChild(host);
     root = createRoot(host, { onCaughtError: () => {} });
   });
 
   afterEach(() => {
     act(() => root.unmount());
+    host.remove();
     vi.unstubAllGlobals();
   });
 
@@ -56,6 +60,30 @@ describe('面板局部恢复', () => {
     expect(host.textContent).toBe('预览正常');
     expect(host.querySelector('input')).toBe(input);
     expect(input.value).toBe('尚未持久化');
+  });
+
+  it('依赖失败时提供重新载入，弹窗焦点移出后收回并可用 Esc 关闭', () => {
+    const close = vi.fn();
+    function Broken(): null {
+      throw new PaneReloadRequired();
+    }
+    act(() => root.render(
+      <>
+        <input aria-label="outside" />
+        <PaneBoundary className="dialog" overlayClassName="overlay" message="预览失败" action={{ label: '关闭', run: close }}>
+          <Broken />
+        </PaneBoundary>
+      </>,
+    ));
+    const dialog = host.querySelector('[role="alertdialog"]')!;
+    const buttons = Array.from(dialog.querySelectorAll('button')).map((button) => button.textContent);
+    expect(buttons).toEqual(['重试', '关闭', '重新载入窗口']);
+    expect(document.activeElement).toBe(dialog.querySelectorAll('button')[1]);
+    const outside = host.querySelector<HTMLInputElement>('input[aria-label="outside"]')!;
+    act(() => outside.focus());
+    expect(document.activeElement).toBe(dialog.querySelectorAll('button')[0]);
+    act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it('加载中切换文档复用请求，模块就绪时只显示最后选中的文档', async () => {

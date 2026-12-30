@@ -1490,6 +1490,15 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
     });
 
     return () => {
+      // 面板被错误边界卸载时不会再有 blur 或防抖回调。先同步交出待上报的输入，
+      // 清理阶段不使用 flushSync，交给 React 在提交后处理这次会话更新。
+      if (pendingInput.current && !cancelled && userInteractedRef.current) {
+        try {
+          (onUserInput ?? onChange)(editorRef.current?.getValue() ?? latestSource.current);
+        } catch (error) {
+          console.error('[Folia] 卸载前补提输入失败:', error);
+        }
+      }
       cancelled = true;
       pendingInput.current = false;
       if (flushInputRef) flushInputRef.current = null;
