@@ -12,6 +12,7 @@ import {
   type FileChild,
 } from 'docx';
 
+import { commonmarkLanguage } from '@codemirror/lang-markdown';
 import type { PresetConfig } from './types';
 import { getPreset, DEFAULT_PRESET_ID } from './config';
 import {
@@ -37,7 +38,8 @@ import { decodeMarkdownImageDestination, markdownBlobImageReferences, markdownFe
 
 interface WordPendingExport {
   images?: WordPendingImages;
-  handledBlobImages: Map<string, number>;
+  handledBlobImages: Set<number>;
+  codeLines: Set<number>;
 }
 
 // ---------------------------------------------------------------------------
@@ -68,18 +70,39 @@ async function markdownToDocxInner(
 ): Promise<Blob> {
   const config = preset ?? getPreset(DEFAULT_PRESET_ID);
 
-  // 1. 预处理：去除 HTML 注释
-  const processed = content.replace(/<!--[\s\S]*?-->/g, (comment) => comment.replace(/[^\n]/g, ''));
+  // 源位置始终对应原文；仅遮盖语法树确认的注释，保持 CRLF 和字符偏移。
+  const comments: Array<{ from: number; to: number }> = [];
+  const codeLines = new Set<number>();
+  commonmarkLanguage.parser.parse(content).iterate({
+    enter(node) {
+      if (node.name === 'Comment' || node.name === 'CommentBlock') {
+        comments.push({ from: node.from, to: node.to });
+        return false;
+      }
+      if (node.name === 'CodeBlock') {
+        let start = content.lastIndexOf('\n', node.from - 1) + 1;
+        while (start < node.to) {
+          codeLines.add(start);
+          const next = content.indexOf('\n', start);
+          if (next < 0) break;
+          start = next + 1;
+        }
+        return false;
+      }
+    },
+  });
+  let processed = content;
+  for (const { from, to } of comments.reverse()) {
+    processed = processed.slice(0, from) + processed.slice(from, to).replace(/[^\r\n]/g, ' ') + processed.slice(to);
+  }
 
-  // 2. 状态机 → 段落
-  const pendingExport: WordPendingExport = { images: pendingImages, handledBlobImages: new Map() };
+  const pendingExport: WordPendingExport = { images: pendingImages, handledBlobImages: new Set(), codeLines };
   const paragraphs = await parseLines(processed, config, docPath, pendingExport);
-  const locations = new Map<string, number[]>();
-  const references = markdownBlobImageReferences(processed, locations);
-  if (references.size !== pendingExport.handledBlobImages.size ||
-      [...references].some(([url, count]) => pendingExport.handledBlobImages.get(url) !== count)) {
-    const lines = [...references].filter(([url, count]) => pendingExport.handledBlobImages.get(url) !== count)
-      .flatMap(([url]) => locations.get(url) ?? []);
+  const positions: Array<{ url: string; from: number }> = [];
+  markdownBlobImageReferences(content, undefined, positions);
+  const missing = positions.filter(({ from }) => !pendingExport.handledBlobImages.has(from));
+  if (missing.length) {
+    const lines = missing.map(({ from }) => content.slice(0, from).split('\n').length);
     throw new PendingWordImageError('unsupportedPlacement', [...new Set(lines)].sort((a, b) => a - b));
   }
 
@@ -137,7 +160,7 @@ export async function parseLines(content: string, config: PresetConfig, docPath?
 
   for (const block of tableBlocks) {
     if (block.start > cursor) {
-      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config, docPath, pendingExport));
+      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config, docPath, pendingExport, cursor));
     }
 
     paragraphs.push(createHtmlTable(block.html, config));
@@ -145,13 +168,13 @@ export async function parseLines(content: string, config: PresetConfig, docPath?
   }
 
   if (cursor < content.length) {
-    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config, docPath, pendingExport));
+    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config, docPath, pendingExport, cursor));
   }
 
   return paragraphs;
 }
 
-async function parseMarkdownLines(content: string, config: PresetConfig, docPath?: string, pendingExport?: WordPendingExport): Promise<FileChild[]> {
+async function parseMarkdownLines(content: string, config: PresetConfig, docPath?: string, pendingExport?: WordPendingExport, baseOffset = 0): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const lines = content.split('\n');
 
@@ -188,7 +211,10 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
     }
   };
 
+  let lineOffset = baseOffset;
   for (const rawLine of lines) {
+    const currentOffset = lineOffset;
+    lineOffset += rawLine.length + 1;
     const line = rawLine;
 
     // ---- code_block ----
@@ -216,6 +242,13 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
     }
 
     // ---- normal ----
+
+    if (pendingExport?.codeLines.has(currentOffset)) {
+      flushQuote();
+      flushTable();
+      paragraphs.push(...addCodeBlock([line.replace(/^(?: {4}|\t)/, '')], '', config));
+      continue;
+    }
 
     const opening = markdownFenceOpen(line);
     if (opening) {
@@ -286,6 +319,9 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
       flushTable();
       const imgParagraphs = await addImage(decodeMarkdownImageDestination(imgMatch.destination), imgMatch.alt, config, docPath, pendingExport);
       paragraphs.push(...imgParagraphs);
+      if (pendingExport && /^blob:/i.test(decodeMarkdownImageDestination(imgMatch.destination))) {
+        pendingExport.handledBlobImages.add(currentOffset + line.indexOf(imageLine) + imgMatch.start);
+      }
       continue;
     }
     // 兼容原有非临时图片的宽松路径（例如未经规范化的含空格路径）。
@@ -750,7 +786,6 @@ async function addImage(
 ): Promise<Paragraph[]> {
   // blob 是内存对象标识，不是磁盘路径。失效的内存图片不应默默生成不完整的 Word。
   const pending = /^blob:/i.test(url) ? getWordPendingImage(url, pendingExport?.images) : undefined;
-  if (pending && pendingExport) pendingExport.handledBlobImages.set(url, (pendingExport.handledBlobImages.get(url) ?? 0) + 1);
   if (pending) alt = alt.replace(/（待落盘）$/u, '');
   const caption = createImageCaption(alt, config);
   // 创建文本占位符（降级方案）

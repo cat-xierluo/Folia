@@ -270,7 +270,7 @@ export function decodeMarkdownImageDestination(value: string): string {
 }
 
 /** 独立于 Word 行解析器核对真实图片，避免未支持的语法静默丢失临时图。 */
-export function markdownBlobImageReferences(markdown: string, locations?: Map<string, number[]>): Map<string, number> {
+export function markdownBlobImageReferences(markdown: string, locations?: Map<string, number[]>, positions?: Array<{ url: string; from: number }>): Map<string, number> {
   const references = new Map<string, number>();
   const definitions = new Map<string, string>();
   const images: Array<{ destination?: string; label?: string; from: number }> = [];
@@ -278,6 +278,7 @@ export function markdownBlobImageReferences(markdown: string, locations?: Map<st
   const add = (url: string, from: number) => {
     if (!/^blob:/i.test(url)) return;
     references.set(url, (references.get(url) ?? 0) + 1);
+    positions?.push({ url, from });
     if (locations) {
       const lines = locations.get(url) ?? [];
       lines.push(markdown.slice(0, from).split('\n').length);

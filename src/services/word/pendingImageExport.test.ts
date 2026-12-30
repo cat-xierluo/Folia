@@ -401,3 +401,68 @@ it('已注册内存图片的实体地址可捕获并实际嵌入，引用式位�
     expect(mock.save).not.toHaveBeenCalled();
   } finally { store.clear(); }
 });
+
+it('围栏中的注释开标记不吞正文图片，CRLF 与真实注释保持原行号', async () => {
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: red, desiredName: 'a.png', mime: 'image/png' });
+  const text = `\`\`\`\r\n<!-- 字面代码\r\n\`\`\`\r\n\r\n${inserted.markdown}\r\n-->\r\n\r\n<!-- 真注释 -->\r\n\r\n<table><tr><td>表格保留</td></tr></table>`;
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+  try {
+    await exportToWord(text, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, text));
+    const zip = await JSZip.loadAsync(output!);
+    const xml = await zip.file('word/document.xml')!.async('string');
+    expect(xml).toContain('&lt;!-- 字面代码');
+    expect(xml).toContain('表格保留');
+    expect(xml).toContain('<w:tbl>');
+    expect(xml).not.toContain('真注释');
+    expect(await zip.file(/^word\/media\/.+\.png$/)[0].async('uint8array')).toEqual(red);
+    mock.save.mockClear();
+    const inline = text.replace(inserted.markdown, `正文 ${inserted.markdown}`);
+    await expect(exportToWord(inline, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, inline))).rejects.toMatchObject({ problem: 'unsupportedPlacement', lines: [5] });
+    expect(mock.save).not.toHaveBeenCalled();
+  } finally { store.clear(); }
+});
+
+it('缩进代码同址图片不能抵消正文行内图片，且代码本身不读取图片', async () => {
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: red, desiredName: 'a.png', mime: 'image/png' });
+  const code = `    ${inserted.markdown}`;
+  const text = `${code}\n\n行内 ${inserted.markdown}`;
+  try {
+    await expect(exportToWord(text, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, text))).rejects.toMatchObject({ problem: 'unsupportedPlacement', lines: [3] });
+    expect(mock.save).not.toHaveBeenCalled();
+    expect(mock.invoke).not.toHaveBeenCalled();
+    let output: ArrayBuffer | undefined;
+    mock.save.mockResolvedValue('/synthetic/a.docx');
+    mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+    await exportToWord(`${code}\n\n正文文字`, 'a.md');
+    const zip = await JSZip.loadAsync(output!);
+    expect(zip.file(/^word\/media\//)).toHaveLength(0);
+    const xml = await zip.file('word/document.xml')!.async('string');
+    expect(xml).toContain('blob:');
+    expect(xml).toContain('正文文字');
+  } finally { store.clear(); }
+});
+
+
+it('缩进代码中的 HTML 表格原样输出，后续普通表格及重复图片保留', async () => {
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: red, desiredName: 'a.png', mime: 'image/png' });
+  const text = `    <table><tr><td>代码表格</td></tr></table>\n\n${inserted.markdown}\n\n<table><tr><td>真实表格</td></tr></table>\n\n${inserted.markdown}`;
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+  try {
+    await exportToWord(text, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, text));
+    const zip = await JSZip.loadAsync(output!);
+    const xml = await zip.file('word/document.xml')!.async('string');
+    expect(xml).toContain('&lt;table&gt;');
+    expect(xml).toContain('代码表格');
+    expect(xml).toContain('真实表格');
+    expect(xml.match(/<w:tbl>/g)).toHaveLength(1);
+    expect(xml.match(/<w:drawing>/g)).toHaveLength(2);
+    expect(await zip.file(/^word\/media\/.+\.png$/)[0].async('uint8array')).toEqual(red);
+  } finally { store.clear(); }
+});

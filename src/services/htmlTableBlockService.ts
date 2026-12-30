@@ -1,3 +1,4 @@
+import { commonmarkLanguage } from '@codemirror/lang-markdown';
 import { markdownFenceClose } from './markdownImagePathNormalizer';
 
 export interface HtmlTableBlock {
@@ -64,17 +65,21 @@ function findFencedCodeRanges(source: string): SourceRange[] {
 
 function findHtmlCommentRanges(source: string): SourceRange[] {
   const ranges: SourceRange[] = [];
-  let cursor = 0;
-
-  while (cursor < source.length) {
-    const start = source.indexOf('<!--', cursor);
-    if (start === -1) break;
-
-    const close = source.indexOf('-->', start + 4);
-    const end = close === -1 ? source.length : close + 3;
-    ranges.push({ start, end });
-    cursor = end;
-  }
+  commonmarkLanguage.parser.parse(source).iterate({
+    enter(node) {
+      if (node.name === 'Comment' || node.name === 'CommentBlock') {
+        ranges.push({ start: node.from, end: node.to });
+        return false;
+      }
+      if (node.name === 'HTMLBlock') {
+        const html = source.slice(node.from, node.to);
+        for (const match of html.matchAll(/<!--[\s\S]*?(?:-->|$)/g)) {
+          ranges.push({ start: node.from + match.index, end: node.from + match.index + match[0].length });
+        }
+        return false;
+      }
+    },
+  });
 
   return ranges;
 }
@@ -144,7 +149,17 @@ function mergeRanges(ranges: SourceRange[]): SourceRange[] {
 }
 
 function findIgnoredRanges(source: string): SourceRange[] {
+  const indentedCode: SourceRange[] = [];
+  commonmarkLanguage.parser.parse(source).iterate({
+    enter(node) {
+      if (node.name === 'CodeBlock') {
+        indentedCode.push({ start: node.from, end: node.to });
+        return false;
+      }
+    },
+  });
   return mergeRanges([
+    ...indentedCode,
     ...findFencedCodeRanges(source),
     ...findHtmlCommentRanges(source),
     ...findRawTextElementRanges(source),
