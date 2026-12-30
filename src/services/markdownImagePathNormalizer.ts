@@ -201,16 +201,74 @@ export function hasPendingManagedImage(markdown: string): boolean {
   return pending;
 }
 
-/** 仅供导出核对 Markdown blob 图片（包括已改 alt 的图片）；跳过代码和普通链接。 */
-export function countMarkdownBlobImages(markdown: string): number {
-  if (!/blob:/iu.test(markdown)) return 0;
-  let count = 0;
+/** 与 Word 解析共享围栏判定：闭合字符、长度及行尾均须匹配。 */
+export function markdownFenceOpen(line: string): string | null {
+  return FENCE_OPEN_PATTERN.exec(line.replace(/\r$/, ''))?.[1] ?? null;
+}
+
+export function markdownFenceClose(line: string, marker: string): boolean {
+  const closing = FENCE_CLOSE_PATTERN.exec(line.replace(/\r$/, ''))?.[1];
+  return !!closing && closing[0] === marker[0] && closing.length >= marker.length;
+}
+
+export interface MarkdownImageReference { start: number; end: number; alt: string; destination: string }
+
+/** 扫描单行图片。支持尖括号、可选标题及目标内配对括号；忽略转义图片。 */
+export function markdownImagesInText(text: string): MarkdownImageReference[] {
+  const result: MarkdownImageReference[] = [];
+  const opener = /!\[((?:[^\]\\]|\\.)*)\]\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = opener.exec(text))) {
+    let slashes = 0;
+    for (let j = match.index - 1; j >= 0 && text[j] === '\\'; j--) slashes++;
+    if (slashes % 2) continue;
+    let i = opener.lastIndex;
+    while (text[i] === ' ' || text[i] === '\t') i++;
+    let destination: string;
+    if (text[i] === '<') {
+      const start = ++i;
+      while (i < text.length && text[i] !== '>') {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+      if (i >= text.length) continue;
+      destination = text.slice(start, i++);
+    } else {
+      const start = i;
+      let depth = 0;
+      while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) { i += 2; continue; }
+        if (text[i] === '(') depth++;
+        else if (text[i] === ')') { if (!depth) break; depth--; }
+        if (/\s/.test(text[i]) && depth === 0) break;
+        i++;
+      }
+      if (depth !== 0) continue;
+      destination = text.slice(start, i);
+    }
+    if (!destination) continue;
+    const rest = text.slice(i);
+    const close = /^(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\)))?[ \t]*\)/.exec(rest);
+    if (!close) continue;
+    const end = i + close[0].length;
+    result.push({ start: match.index, end, alt: match[1], destination });
+    opener.lastIndex = end;
+  }
+  return result;
+}
+
+/** 按地址逐项统计正文中的临时图片；与解析器共用图片语法和围栏规则。 */
+export function markdownBlobImageReferences(markdown: string): Map<string, number> {
+  const references = new Map<string, number>();
   mapImageText(markdown, (text) => {
-    const pattern = /(?<!\\)!\[[^\]\r\n]*\]\(blob:[^\s)]+\)/giu;
-    while (pattern.exec(text)) count++;
+    for (const image of markdownImagesInText(text)) {
+      if (/^blob:/i.test(image.destination)) {
+        references.set(image.destination, (references.get(image.destination) ?? 0) + 1);
+      }
+    }
     return text;
   });
-  return count;
+  return references;
 }
 
 function mapImageText(markdown: string, transform: (text: string) => string): string {
@@ -231,18 +289,17 @@ function mapImageText(markdown: string, transform: (text: string) => string): st
 
     if (fenceMarker !== null) {
       out.push(line);
-      const closing = FENCE_CLOSE_PATTERN.exec(content);
-      if (closing && closing[1].charAt(0) === fenceMarker.charAt(0) && closing[1].length >= fenceMarker.length) {
+      if (markdownFenceClose(content, fenceMarker)) {
         fenceMarker = null;
       }
       continue;
     }
 
-    const opening = FENCE_OPEN_PATTERN.exec(content);
+    const opening = markdownFenceOpen(content);
     if (opening) {
       // 开栏行本身（含 info string）不改写——info string 里出现 `![](` 也是
       // 代码语义的一部分（如 markdown 教学文档的示例围栏）。
-      fenceMarker = opening[1];
+      fenceMarker = opening;
       out.push(line);
       continue;
     }

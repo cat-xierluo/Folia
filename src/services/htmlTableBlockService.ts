@@ -1,3 +1,5 @@
+import { markdownFenceClose } from './markdownImagePathNormalizer';
+
 export interface HtmlTableBlock {
   index: number;
   start: number;
@@ -35,12 +37,7 @@ function findFencedCodeRanges(source: string): SourceRange[] {
     const line = source.slice(lineStart, hasLineBreak ? lineEnd : source.length).replace(/\r$/, '');
 
     if (activeFenceMarker) {
-      const closeMatch = line.match(FENCE_OPEN_PATTERN);
-      if (
-        closeMatch &&
-        closeMatch[1][0] === activeFenceMarker &&
-        closeMatch[1].length >= activeFenceLength
-      ) {
+      if (markdownFenceClose(line, activeFenceMarker.repeat(activeFenceLength))) {
         ranges.push({ start: activeFenceStart, end: hasLineBreak ? lineEnd + 1 : source.length });
         activeFenceMarker = null;
         activeFenceLength = 0;
