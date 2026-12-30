@@ -19,7 +19,48 @@ test('两个 CI job 都从 lockfile 取得绑定版本并检查装载', () => {
   }
 });
 
-import { lockedSpecs } from './ci-native-bindings.mjs';
+import { hostBindings, lockedSpecs } from './ci-native-bindings.mjs';
+
+test('发布构建使用受审 npm 锁文件并核验宿主绑定', () => {
+  const release = readFileSync('.github/workflows/release.yml', 'utf8');
+  assert.doesNotMatch(release, /pnpm install|pnpm\/action-setup/);
+  assert.match(release, /npm ci --include=optional/);
+  assert.match(release, /git diff --exit-code -- package.json package-lock.json/);
+  assert.match(release, /node scripts\/ci-native-bindings\.mjs verify-host/);
+  assert.match(release, /tauriScript: npm run tauri/);
+  assert.ok(release.indexOf('npm ci --include=optional') < release.indexOf('verify-host'));
+  assert.ok(release.indexOf('verify-host') < release.indexOf('uses: tauri-apps/tauri-action'));
+});
+
+test('发版准备 PR 在 Windows 预检相同的锁定安装和实际构建', () => {
+  const preflight = workflow.split(/^  release-windows-preflight:/m)[1];
+  assert.ok(preflight);
+  assert.match(preflight, /startsWith\(github.head_ref, 'release\/'\)/);
+  assert.match(preflight, /runs-on: windows-latest/);
+  assert.match(preflight, /npm ci --include=optional --no-audit --no-fund/);
+  assert.match(preflight, /node scripts\/ci-native-bindings\.mjs verify-host/);
+  assert.match(preflight, /npm run tauri -- --version/);
+  assert.match(preflight, /npm run build/);
+  assert.doesNotMatch(preflight, /tauri-apps\/tauri-action|TAURI_SIGNING_PRIVATE_KEY/);
+});
+
+test('release 支持的三种构建宿主均有完整原生绑定锁定记录', () => {
+  const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+  for (const [platform, arch, suffix] of [
+    ['darwin', 'arm64', 'darwin-arm64'],
+    ['darwin', 'x64', 'darwin-x64'],
+    ['win32', 'x64', 'win32-x64-msvc'],
+  ]) {
+    const selection = hostBindings(platform, arch);
+    assert.deepEqual(selection.map(([, name]) => name), [`@rolldown/binding-${suffix}`, `lightningcss-${suffix}`]);
+    const specs = lockedSpecs(lock, selection);
+    assert.equal(specs.length, 2);
+    for (const [, name] of selection) {
+      assert.ok(specs.includes(`${name}@${lock.packages[`node_modules/${name}`].version}`));
+    }
+  }
+  assert.throws(() => hostBindings('freebsd', 'x64'), /Unsupported build host/);
+});
 
 test('从当前 lockfile 的父包与平台条目推导版本', () => {
   const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));

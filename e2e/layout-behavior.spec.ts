@@ -893,13 +893,10 @@ test('settings tab switch keeps the current section visible until the lazy secti
   const editorChunkReleased = new Promise<void>((resolve) => {
     releaseEditorChunk = resolve;
   });
-  let markEditorChunkRequested: (() => void) | undefined;
-  const editorChunkRequested = new Promise<void>((resolve) => {
-    markEditorChunkRequested = resolve;
-  });
+  let editorChunkRequested = false;
 
-  await page.route('**/src/components/settings/EditorSection.tsx*', async (route) => {
-    markEditorChunkRequested?.();
+  await page.route(/\/(?:src\/components\/settings\/EditorSection\.tsx|assets\/EditorSection-[^/?]+\.js)(?:\?.*)?$/, async (route) => {
+    editorChunkRequested = true;
     await editorChunkReleased;
     await route.continue();
   });
@@ -919,18 +916,21 @@ test('settings tab switch keeps the current section visible until the lazy secti
   });
 
   await page.getByRole('button', { name: '编辑器', exact: true }).click();
-  await editorChunkRequested;
-  await page.waitForTimeout(150);
+  try {
+    await expect.poll(() => editorChunkRequested).toBe(true);
+    await page.waitForTimeout(150);
 
-  await expect(page.getByRole('button', { name: '编辑器', exact: true })).toHaveClass(/active/);
-  await expect(page.getByRole('heading', { name: '通用' })).toBeVisible();
-  const fallbackFrames = await page.evaluate(() => (
-    (window as typeof window & { __settingsSectionSwitchProbe?: { fallbackFrames: number } })
-      .__settingsSectionSwitchProbe?.fallbackFrames ?? -1
-  ));
-  expect(fallbackFrames).toBe(0);
+    await expect(page.getByRole('button', { name: '编辑器', exact: true })).toHaveClass(/active/);
+    await expect(page.getByRole('heading', { name: '通用' })).toBeVisible();
+    const fallbackFrames = await page.evaluate(() => (
+      (window as typeof window & { __settingsSectionSwitchProbe?: { fallbackFrames: number } })
+        .__settingsSectionSwitchProbe?.fallbackFrames ?? -1
+    ));
+    expect(fallbackFrames).toBe(0);
+  } finally {
+    releaseEditorChunk?.();
+  }
 
-  releaseEditorChunk?.();
   await expect(page.getByRole('heading', { name: /编辑器/ })).toBeVisible();
   await expect(page.getByRole('heading', { name: '通用' })).toHaveCount(0);
 });
