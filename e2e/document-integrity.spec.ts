@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { Document, Packer, Paragraph } from 'docx';
 import JSZip from 'jszip';
+import { readFileSync } from 'node:fs';
 
 // 只替代原生 IPC。实际编辑、存储、Mammoth 转换及纸张分页均在应用内执行。
 async function openDocument(page: Page, content: string, options: {
@@ -188,6 +189,42 @@ async function openDocument(page: Page, content: string, options: {
   }, { content, options });
   await page.goto(options.childLabel ? '/?mode=tab-window&label=' + options.childLabel + '&tabIds=sibling' : '/');
 }
+
+test('旧本地视频和相对路径音频经过受控读取，在编辑器中可解码且不改写源码', async ({ page }) => {
+  const legacy = 'asset://localhost/' + encodeURIComponent('/synthetic/clip.webm');
+  const markdown = '<video controls src="' + legacy + '"></video>\n\n<audio controls src="./silence.wav"></audio>';
+  // Two uniform black frames, no audio track. The companion WAV is silent PCM.
+  const video = Array.from(Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIMEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEyTbuMU6uEHFO7a1OsggH27AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjMuMS4xMDJXQYxMYXZmNjMuMS4xMDJEiYhAeQAAAAAAABZUrmvXrgEAAAAAAABO14EBc8WI0vTl/7jZbr6cgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QL68IA4JCwgSC6gSCagQJVsIRVuYEBVe6BAOwBAAAAAAAAAgAAElTDZ/pzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYzLjEuMTAyc3PVY8CLY8WI0vTl/7jZbr5nyKBFo4dFTkNPREVSRIeTTGF2YzYzLjEuMTAyIGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDAuNDAwMDAwMDAwAB9DtnXA54EAo6SBAACAMAIAnQEqIAAgAABHCIWFiIWEiAICAAeQ88nA/v+rUICjlYEAyACxAQAFEKwAGAAYWC/0AAhwABxTu2uRu4+zgQC3iveBAfGCAbHwgQM=', 'base64'));
+  const audio = Array.from(readFileSync(new URL('../src/services/__fixtures__/media-241/silence.wav', import.meta.url)));
+  await openDocument(page, markdown);
+  await expect(page.locator('.cm-content')).toContainText('silence.wav');
+  await page.evaluate(({ video, audio }) => {
+    const native = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> }
+    }).__TAURI_INTERNALS__;
+    const original = native.invoke.bind(native);
+    native.invoke = async (cmd, args) => {
+      if (cmd === 'read_presentation_resource' && args.mediaOnly === true) {
+        if (args.path === '/synthetic/clip.webm') return Uint8Array.from(video).buffer;
+        if (args.path === '/synthetic/silence.wav') return Uint8Array.from(audio).buffer;
+      }
+      return original(cmd, args);
+    };
+  }, { video, audio });
+  await page.getByRole('button', { name: '源码模式' }).click();
+  const videoElement = page.locator('.vditor-ir video').first();
+  const audioElement = page.locator('.vditor-ir audio').first();
+  await expect(videoElement).toHaveAttribute('src', /^data:video\/webm;base64,/);
+  await expect(audioElement).toHaveAttribute('src', /^data:audio\/wav;base64,/);
+  for (const media of [videoElement, audioElement]) {
+    await expect.poll(() => media.evaluate((element: HTMLMediaElement) => element.readyState)).toBeGreaterThanOrEqual(1);
+  }
+  await page.getByRole('button', { name: '源码模式' }).click();
+  await expect(page.locator('.cm-content')).toContainText(legacy);
+  await expect(page.locator('.cm-content')).toContainText('./silence.wav');
+  await expect(page.locator('[data-dirty]')).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+});
 
 test('超过单标签阈值的未命名草稿在重新载入后保留正文与未保存状态', async ({ page }) => {
   const content = '草稿开头\n' + '法律文档段落\n'.repeat(40000) + '草稿末尾';
