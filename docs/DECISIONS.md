@@ -253,7 +253,7 @@
 
 ### [DEC-138] - 2026-08-14 - 绝对路径图片引用误判为相对路径（ISS-127 / PR #128）
 
-**背景**：macOS 用户在 Markdown 里用 `![alt](/Users/.../xxx.png)` 这种 POSIX 绝对路径引用本地图片，编辑器显示「图片数据损坏，图片字节可能不完整或格式不受支持」（`decode-failed`）。PNG 文件本身完好（211886 字节，magic bytes 正确）。根因是 `src/services/htmlPresentationService.ts:resolveLocalResourcePath` 经 `isRelativeLocalUrl()` 判定路径类型——它的排除规则只检查 scheme `:` / `#` / `//`，但漏判 POSIX `/` 开头。绝对路径因此走进「目录拼接」分支，被错拼成 `/Users/.../note.md/Users/.../xxx.png`。该无效路径经 `convertFileSrc()` 转 `asset://localhost/<bogus>`，`<img>` 加载失败，因 src 以 `asset:` 开头被 `WysiwygEditorPane.classifyError` 归类为 `decode-failed`、触发 `MediaPlaceholder` "图片数据损坏" 占位（`MediaPlaceholder.tsx:43,53`）。
+**背景**：macOS 用户在 Markdown 里用 `![alt](/example/xxx.png)` 这种 POSIX 绝对路径引用本地图片，编辑器显示「图片数据损坏，图片字节可能不完整或格式不受支持」（`decode-failed`）。PNG 文件本身完好（211886 字节，magic bytes 正确）。根因是 `src/services/htmlPresentationService.ts:resolveLocalResourcePath` 经 `isRelativeLocalUrl()` 判定路径类型——它的排除规则只检查 scheme `:` / `#` / `//`，但漏判 POSIX `/` 开头。绝对路径因此走进「目录拼接」分支，被错拼成 `/example/note.md/example/xxx.png`。该无效路径经 `convertFileSrc()` 转 `asset://localhost/<bogus>`，`<img>` 加载失败，因 src 以 `asset:` 开头被 `WysiwygEditorPane.classifyError` 归类为 `decode-failed`、触发 `MediaPlaceholder` "图片数据损坏" 占位（`MediaPlaceholder.tsx:43,53`）。
 
 **决策/结论**：`resolveLocalResourcePath` 入口识别 POSIX / Windows 绝对路径（POSIX：`startsWith('/') && !startsWith('//')` 排除 protocol-relative URL；Windows：`/^[A-Za-z]:\//`），命中后跳过目录拼接、直接返回解码后的资源路径，仍走 `isSensitivePath` 守卫保护（防止恶意 md 通过 asset 协议探查 `/etc` / `~/.ssh`）。`usesWindowsSeparators` 改由 `resourceUrl` 自身决定（绝对路径场景下 filePath 不可信）。选最小修复而非新增 helper（如 `isAbsoluteLocalUrl`）：函数本身已用 `isSensitivePath` 守卫、调用方（localImageResolver / htmlPresentationService）都期望 `resolveLocalResourcePath` 返回可直接传给 `convertFileSrc` 的绝对路径，抽象独立 helper 会让 caller 多一次判断、收益不明显。
 
@@ -1862,6 +1862,8 @@ npm `docx` 包与 python-docx 功能完全对等（rowspan/CJK 字体 API 更好
 - Mermaid 图表在 Word 导出中降级为文本
 
 **补充（2026-12-30）：** Word 导出在等待图片读取期间，用户仍可切换标签发起另一份导出。相对资源路径仅沿本次 `markdownToDocx` → `parseLines` → `parseMarkdownLines` → `addImage` 调用链传递，移除可被其他调用覆盖或清空的模块状态；不改变导出顺序、资源访问权限、单次导出的路径解析及读取失败占位策略。
+
+未落盘位图同样按本次导出正文捕获已注册资源，仅沿解析调用链消费精确对象地址，不转成磁盘路径、不调用保存或落盘、不修改编辑器正文。支持当前 DOCX 位图格式及单图 20 MiB 原有限额；失效或无法渲染的临时图明确拒绝导出，既有已落盘图错误仍按原契约生成文字占位。未支持的行内/表格临时 Markdown 图片提示移至独立段落。
 
 ### [DEC-001] - 2026-05-15 - 桌面框架选型：Tauri v2
 
