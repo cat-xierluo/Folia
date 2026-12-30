@@ -175,8 +175,8 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 ## 启动性能策略
 
-- `AppLayout` 对编辑器、右侧预览、DOCX、HTML 演示及表格弹窗分别设置 `PaneBoundary`。错误只卸载对应子树，编辑模式或标签变化后重新尝试，正文和标签仍由会话管理。边界覆盖 React 渲染及异步模块加载错误，事件回调和编辑器内部异步操作仍由各自的错误处理负责。
-- `lazyPane` 共享正在加载或已成功的模块。导入失败后，下一次挂载使用新的 `React.lazy` 实例和带重试序号的本地模块地址。生产构建仅在这种重试时读取 Vite 的 `build-manifest.json`，校验分包名后加载。
+- `AppLayout` 对编辑器、右侧预览、DOCX、HTML 演示及表格弹窗分别设置 `PaneBoundary`。错误只卸载对应子树，编辑模式或标签变化后重新尝试，正文和标签仍由会话管理。边界覆盖 React 渲染及异步模块加载错误，事件回调和编辑器内部异步操作仍由各自的错误处理负责。所见即所得编辑器被卸载时，待上报的输入先同步写入会话，Vditor 销毁时的 blur 回调不再重复提交。
+- `lazyPane` 共享正在加载或已成功的模块。导入失败后，下一次挂载使用新的 `React.lazy` 实例和带重试序号的本地模块地址。生产构建仅在这种重试时读取 Vite 的 `build-manifest.json`，校验分包名，补载清单中的样式并逐个探测静态依赖。静态依赖失败会被浏览器的模块映射记住，此时抛出 `PaneReloadRequired`，由边界提供「重新载入窗口」；会话在页面离开前保存，未保存草稿随之恢复。
 - 首屏只加载应用 shell、Toolbar、StatusBar、WYSIWYG 外壳和少量设置逻辑。
 - Tauri 文件服务从主入口移出，打开、保存、自动保存时才动态加载 dialog/fs 相关代码。
 - CodeMirror 编辑器通过 `React.lazy()` 拆分，仅在用户点击“源码模式”时加载。
