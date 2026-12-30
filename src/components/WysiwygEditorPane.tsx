@@ -1017,6 +1017,8 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
     };
   }, [filePath]);
 
+  // 清理阶段拿不到 Vditor 初始化回调里的 options，用同一个发布入口补提输入。
+  const inputPublisherRef = useRef<((value: string) => void) | null>(null);
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -1442,6 +1444,7 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
       };
       const editor = new Vditor(hostRef.current, options);
       editorRef.current = editor;
+      inputPublisherRef.current = options.input ?? null;
       if (flushInputRef) {
         flushInputRef.current = () => {
           if (cancelled || !pendingInput.current) return;
@@ -1490,6 +1493,16 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
     });
 
     return () => {
+      // 面板被错误边界卸载时不会再有 blur 或防抖回调。先同步交出待上报的输入，
+      // 沿用 input 回调里的清洗和发布链；清理阶段不使用 flushSync。
+      const pendingEditor = editorRef.current;
+      if (pendingInput.current && !cancelled && userInteractedRef.current && pendingEditor) {
+        try {
+          inputPublisherRef.current?.(pendingEditor.getValue());
+        } catch (error) {
+          console.error('[Folia] 卸载前补提输入失败:', (error as Error)?.name);
+        }
+      }
       cancelled = true;
       pendingInput.current = false;
       if (flushInputRef) flushInputRef.current = null;
