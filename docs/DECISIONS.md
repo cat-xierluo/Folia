@@ -95,6 +95,10 @@
 - **两条 Gitee API 事实（备查）:** ① 附件 id 只在 `GET .../releases/{id}/attach_files` 返回，删除须走 `DELETE .../releases/{id}/attach_files/{attachment_id}`——`.../assets?name=...` 是无效路径（这正是当年 release.yml 里被 `|| true` 吞掉的 DELETE 失效、9 份同名清单越积越多的根因）；② `GET /releases/download/{tag}/{file}` 在目标 release 无同名资产时会回退到仓库内其它 release 的同名资产，故必须清掉全仓所有 release 的 `latest.json` 才能让端点真正 404。
 - **边界与遗留:** 已安装存量（0.6.4~0.8.2）内置的 Gitee 兜底端点无法由代码 PR 移除——唯一补救是服务端删除 Gitee `latest` release（id 769689）下 9 份陈旧 `latest.json` 使其 404，由 maintainer 手动执行（见 TASKS ISS-227 服务端清理小节）。更新完全依赖 GitHub 可达性，国内无代理用户需手动到 Releases 下载（README 与 issue 回复已提供指引）。
 
+### 2026-12-29 普通自动保存采用原始磁盘基线保护
+
+原先只有恢复快照或收到变更后 `autoSaveGuard=verify` 时才重新读盘。本轮正常「新打开文件→外部无通知修改→本地编辑」实测表明，自动重载开关均无法避免自动覆盖外部新稿。每次真正准备 dirty 文档自动写入时复用原字节核对，在同路径写入队列内且先于图片落盘；无法核对或不匹配时保留本地草稿并进入已有冲突提示。未修改手动明确覆盖契约。此时最多增加一次原生文档读盘（沿用既有 10 MiB metadata 预检），而非闲置每 800ms 轮询；读取和写入之间并非原子 CAS，未消除所有并发 IO 竞态。安全优先于可能增加的同步卷延迟。
+
 ### [DEC-147] - 2026-10-17 - Issue #179：异步回填绑定标签快照 + 有界内存本地诊断日志（PR #182）
 
 - **证据与取舍:** 合成 A 保存晚于 B 打开时，手动保存、autosave、另存为 3 条真实 session/reducer 回归在旧代码全部失败。回填采用 tab ID + 原 file 对象快照（`replaceFileIfUnchanged`），而不是返回时的 active tab；期间继续编辑则保守丢弃 UI 回填、保留 dirty 草稿，避免清除更新的内容。此保护不改变已经发出的磁盘写入，也不声称解决同一路径多请求的磁盘写入排序。
@@ -103,6 +107,10 @@
 - **真实 Vditor 补查:** 控制 Lute 延迟并切换标签，可观察到前一实例晚初始化写入复用宿主；`WysiwygEditorPane` 以 tab ID 作为 React key 隔离挂载节点后，连续六轮冷初始化切换、已提交输入归属和脱敏导出通过（原 init effect 本就以 filePath 为依赖重建，故额外代价仅限同路径/无路径标签）。该复现不能证明用户当次偶发报告的唯一根因；输入验收等待既有累计抑制窗口和完整会话提交，不覆盖 Vditor 防抖未提交就立即切走的行为。
 - **验证边界:** 单测覆盖受控读取乱序、保存跨标签、编辑/关闭后拒绝旧快照、脱敏、上限、取消和失败（全量 Vitest 848/848）；隔离 Chromium 新增诊断 E2E 连续六轮通过并纳入 CI；布局与滚动恢复 60 项为 46 通过/14 失败，14 个失败与 main 独立基线逐项相同。原生 WKWebView/保存对话框未运行；用户原偶发报告的根因尚待日志取证，Issue #179 保持开放。
 - **归档说明:** 本条目由 maintainer 合并时从候选分支的独立文件 `docs/diagnostics-decision.md` 迁入，遵循项目「重要决策记录到 docs/DECISIONS.md」约定。
+
+### 2026-12-29 文本解码不允许静默丢失字节
+
+默认 TextDecoder 宽松替换非法字节，会将原始文件变成可编辑的替换字符；再次保存可损失原字节。严格按设置的 UTF-8/GBK/GB18030 解码，非法序列明确拒绝并指引选择合适编码。合法 U+FFFD 与已有编码保存语义不变。不自动检测编码，也不宣称能识别所有语法上合法但选错编码的文件。外部重载遇编码错误时，未更动的旧正文保留并进入现有冲突状态，用户可改设置后明确重载。避免用丢失数据的文本建立新磁盘基准。
 
 ### [DEC-146] - 2026-10-17 - 主窗口状态记忆：独立 window_state 模块持久化普通边界（Issue #178，PR #181）
 
@@ -223,6 +231,8 @@
 2. **测试纳入 typecheck**：新增 `config/tsconfig.test.json`（strict + `types: ["vite/client", "node"]` + DOM.Iterable）,接入 `tsc -b` project references。测试文件从 app config 的 exclude 移到独立 project,`npm run typecheck` 现覆盖生产 + 测试 + 构建脚本三类。
 3. **修测试类型语义零改动**：24 文件 49 条逐条修——未使用 `React` 默认导入 12 处（`jsx: react-jsx` 本就不需要）;mock 泛型签名落后于现行 API（`downloadAppUpdate` 零参泛型 → 真实 `(update, onProgress?)` 签名）;props 漂移（`PreviewPane` 补必填 `tocIds`、`classifyHtmlTableBlocks` mock 补 `start/end`、`CustomThemePreset` 导入源改 `themePresets`、preset 字面量 `satisfies HtmlExportPreset`）;docx `rootKey` 为库 protected 字段,经 `as unknown as { rootKey: string }` 通道断言（与 formatter.test 既有 helper 同思路）;TS 控制流不追踪闭包赋值导致的 never 收窄,读取处显式 cast。**不改任何测试断言与意图**。
 4. **顺带产出**：`npm audit` 恢复可运行——根因为 hermes npm 自带 arborist 8.0.5 的 `edgesOut` 缺陷（`rm -rf node_modules && npm ci` 不能解,换 homebrew npm 规避,已记 ISS-204 备注）;audit 报 dompurify ≤3.4.12 双 XSS 公告,升级 3.4.3→3.4.14（sanitize 主防线依赖,全量回归）。
+
+**2026-12-29 安全审计续：** 采用相同的 reviewed 公告快照对原锁和候选离线比较，只先修复生产依赖的已核版本匹配；不因开发工具公告数量扩大产品依赖升级范围。DOCX 转换增加真实合成文档通过 Mammoth 与 DOMPurify 的兼容回归，保留现行清洗策略。实际版本匹配和验证见 TASKS 同名条目。
 
 **影响**：此后新增测试代码受 strict 约束;typecheck 时间增加一个 project（增量编译,可接受）;`as unknown` 双跳断言在测试内出现但均有注释说明通道原因。lint（`@typescript-eslint/no-unused-vars` 不豁免下划线前缀）与 strict 联动约束新增代码风格。
 
@@ -1970,6 +1980,11 @@ Vditor.preview() 是纯渲染方法，不需要引入完整编辑器。实测可
 - CSP 需保留 `'unsafe-eval'`（Vditor 动态加载资源需要）
 
 ## 第二部分：工作日志
+
+### 2026-12-29（安全专项）：Rust 运行时依赖锁更新
+
+- 当前批次只升级已匹配 RustSec 公告且能保持窄版本线的依赖；不以全量更新或跨主要版本迁移代替验证。修正离线 Cargo 对未变包的 Windows 依赖边降级，并用两平台锁定依赖图确认。
+- 根据运行时反向依赖与公告前置条件区分优先级；尚需上游协同的公告作为剩余审计项，不宣称全部安全。实际版本匹配和验收见 TASKS 的专项条目。
 
 ### 2026-10-19 (ZCode)
 

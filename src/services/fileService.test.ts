@@ -241,6 +241,36 @@ describe('fileService', () => {
     expect(file.dirty).toBe(true);
   });
 
+  it.each([
+    ['UTF-8', [0xd6, 0xd0, 0xce, 0xc4]],
+    ['GBK', [0x81]],
+    ['GB18030', [0x95, 0x32, 0x82]],
+  ] as const)('rejects undecodable %s text rather than returning replacement characters', async (encoding, raw) => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    tauriCoreMock.invoke.mockResolvedValueOnce(Uint8Array.from(raw));
+    const error = await openPath('/synthetic/编码.md', encoding).catch((reason) => reason);
+    expect(error).toMatchObject({ name: 'InvalidDocumentEncodingError', encoding });
+    expect(isAlreadyNotifiedFileError(error)).toBe(true);
+    expect(dialogMock.message).toHaveBeenCalledWith('__tr:openFileInvalidEncodingMessage', { title: '编码.md', kind: 'warning' });
+    expect(tauriCoreMock.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['UTF-8', '合法替换字符：�', bytesOf('合法替换字符：�')],
+    ['GBK', '中文', [214, 208, 206, 196]],
+    ['GB18030', '中文𠀀', [214, 208, 206, 196, 149, 50, 130, 54]],
+  ] as const)('keeps valid %s content and can save it normally', async (encoding, content, raw) => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+    vi.stubGlobal('crypto', webcrypto);
+    tauriCoreMock.invoke.mockResolvedValueOnce(Uint8Array.from(raw)).mockResolvedValueOnce(undefined);
+    const file = await openPath('/synthetic/编码.md', encoding);
+    expect(file.content).toBe(content);
+    expect(dialogMock.message).not.toHaveBeenCalled();
+    const saved = await saveFile({ ...file, content: content + '修改', dirty: true });
+    expect(saved.content).toBe(content + '修改');
+    expect(tauriCoreMock.invoke).toHaveBeenLastCalledWith('write_opened_document', { path: '/synthetic/编码.md', content: content + '修改' });
+  });
+
   it('打开时记录原件字节，转码后的相同正文不能冒充原始版本', async () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
     vi.stubGlobal('crypto', webcrypto);
