@@ -33,6 +33,7 @@ const fileServiceMock = vi.hoisted(() => ({
   matchesDiskVersion: vi.fn(),
   saveFile: vi.fn(),
   saveFileAs: vi.fn(),
+  isAlreadyNotifiedFileError: vi.fn(() => true),
 }));
 
 // ISS-210:mock persist 服务,观测 autosave 是否真的调用它(而非仅透传)。
@@ -625,6 +626,35 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
 
     expect(fileServiceMock.openPath).toHaveBeenCalledWith(path, expect.any(String));
     expect(sessionState.tabs[0].file.content).toBe('新磁盘内容');
+    expect(fileServiceMock.saveFile).not.toHaveBeenCalled();
+  });
+
+  it('手动重载解码失败时保留编辑并阻止自动保存', async () => {
+    localStorage.setItem('folia-settings', JSON.stringify({ autoSave: true, autoReloadExternalChanges: false }));
+    activateTab('/synthetic/manual.md', false);
+    let rejectRead!: (error: Error) => void;
+    fileServiceMock.openPath.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRead = reject; }));
+    await act(async () => { root.render(<AppLayout />); await flushPromises(); });
+    await act(async () => {
+      host.querySelector('[role="tab"][data-tab="tab-1"]')!.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true }),
+      );
+    });
+    const reload = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+      .find((item) => item.textContent === '重新载入')!;
+    await act(async () => { reload.click(); await flushPromises(); });
+    expect(sessionState.tabs[0].autoSaveGuard).toBe('verify');
+    await act(async () => {
+      sessionState.tabs[0].file = { ...sessionState.tabs[0].file, content: '本地编辑', dirty: true };
+      root.render(<AppLayout />);
+      await flushPromises();
+    });
+    const error = new Error('invalid bytes');
+    error.name = 'InvalidDocumentEncodingError';
+    await act(async () => { rejectRead(error); await flushPromises(); });
+    expect(sessionState.tabs[0].autoSaveGuard).toBe('conflict');
+    expect(sessionState.tabs[0].file.content).toBe('本地编辑');
+    await act(async () => { vi.advanceTimersByTime(1000); await flushPromises(); });
     expect(fileServiceMock.saveFile).not.toHaveBeenCalled();
   });
 
