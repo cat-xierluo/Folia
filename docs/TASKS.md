@@ -121,6 +121,14 @@
 - **临时资源：** 服务 worker 已完成并交回文件，尝试归档 `feedback-service` worktree 时宿主返回 “protected by a pinned task or workspace”，记为 CLEANUP_PENDING；保留受保护现场，不强行移除。
 - **未验与交付边界：** 首次交付未改 Rust 或原生权限，未打包/安装新候选；后续 macOS Tauri 开发入口的保存与系统浏览器打开实测见上方“#219 后续”卡，Windows WebView2 与新安装包仍 NOT_VERIFIED。未发布。浏览器 fallback 的 `window.open` 无法确认浏览器阻止弹窗，与既有 opener 一致，不将“打开反馈页”当作 GitHub 已收到提交。
 
+### 开发工具链安全补丁（2026-12-29 安全专项）
+
+- **范围：** Vite 8.0.13→8.1.7、Vitest 4.1.11→4.1.12、ESLint 传递依赖 cross-spawn 7.0.6→7.1.1，以及它们要求的开发依赖版本。未变更任何生产依赖。Vite/Windows batch 两条 critical 公告的前置条件为网络暴露开发服务和 Windows 不可信参数；未证实 Folia 的实际攻击路径。
+- [x] 干净 npm ci（不执行安装脚本）、现有 ESLint 严格校验、Vitest 86 文件 / 1113 项、typecheck、Vite 生产 build（最大 JS chunk 372.74 kB）、Rust 95 项及 locked cargo check。原有 jsdom Node engine 警告仍在（本机 24.14.0，jsdom 要求 24.15.0，未扩大）。
+- [x] 官方已复核公告库 2c4d756，本地版本匹配 main 72→54，移除 18 条（含两条 critical），无新增；另一个生产补丁 #240 已独立处理 19 条生产匹配及重叠的两条 dev nanoid 匹配。未外发依赖清单。
+- **CI 绑定修复：** 两个 Ubuntu job 保留显式安装原生绑定，安装前从 lockfile 读取 Rolldown 与 Lightning CSS 的 Linux 绑定版本，安装后检查父包与绑定版本并加载模块；Node 脚本回归覆盖两处工作流、锁文件缺失/不一致、已安装版本漂移和装载失败。当前锁定版本分别为 1.1.8 和 1.32.0。`node --test scripts/ci-native-bindings.test.mjs` 在原工作流接线下退出 1，修复后 4/4 通过、退出 0；两处安装脚本 `bash -n` 及 YAML 解析通过。当前无 node_modules，Linux GitHub Actions 的实际安装与装载待 CI 验证。
+- **验收：** 完整浏览器 E2E 226/226 通过（已有 Chromium 1255；锁定 1234 未安装，临时配置不入仓）；不以公告数量替代真实安全性，不声称已在 Windows 原生复现攻击。
+
 ### GitHub Issue #211：标题起点编辑边界（2026-10-24 至 25，北京时间，dot 按用户要求）
 
 - **2026-12-29 审计候选** Chromium 的 2 项失焦保存和 1 项空标题候选可见性用例已移除预期失败标记，在开发和生产入口均通过。Windows 实机光标及输入法复验仍待完成，保持该项开放。

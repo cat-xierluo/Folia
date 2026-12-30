@@ -6,7 +6,7 @@
 |---|---|---|
 | 桌面框架 | Tauri v2 | 2.11.1 |
 | 前端框架 | React + TypeScript | React 19, TS 6 |
-| 构建工具 | Vite | 8 |
+| 构建工具 | Vite | 8.1.x（安全修复最低 8.1.7） |
 | Markdown 编辑/渲染 | Vditor IR + Vditor.preview() | 3.11.2（Lute 引擎） |
 | 源码编辑器 | CodeMirror 6 | @uiw/react-codemirror 4.25 |
 | 文件操作 | Tauri plugin-dialog / plugin-fs | |
