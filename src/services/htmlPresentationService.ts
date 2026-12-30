@@ -77,12 +77,12 @@ function decodeResourcePath(path: string): string {
   }
 }
 
-function normalizePathParts(parts: string[]): string[] {
+function normalizePathParts(parts: string[], keepDriveRoot = false): string[] {
   const normalized: string[] = [];
   parts.forEach((part) => {
     if (!part || part === '.') return;
     if (part === '..') {
-      normalized.pop();
+      if (!keepDriveRoot || normalized.length > 1) normalized.pop();
       return;
     }
     normalized.push(part);
@@ -146,11 +146,15 @@ export function resolveLocalResourcePath(filePath: string | undefined, resourceU
   // absolute path directly, but still apply the sensitive-path guard so a
   // crafted Markdown cannot probe /etc or .ssh via the asset protocol.
   if (isUnixAbsolute || isWindowsAbsolute) {
-    if (isSensitivePath(decoded)) return undefined;
+    const normalized = `${isUnixAbsolute ? '/' : ''}${normalizePathParts(decoded.split('/'), isWindowsAbsolute).join('/')}`;
+    if (isSensitivePath(decoded) || isSensitivePath(normalized)) return undefined;
+    // Normalize only for the deny-list comparison. Keep the original absolute
+    // path for the native canonicalization; a symlink followed by ".." may
+    // have a different real parent than its lexical parent.
     return usesWindowsSeparators ? decoded.replaceAll('/', '\\') : decoded;
   }
 
-  if (!isRelativeLocalUrl(resourceUrl)) return undefined;
+  if (decoded.startsWith('//') || !isRelativeLocalUrl(resourceUrl)) return undefined;
 
   const normalizedFilePath = filePath.replaceAll('\\', '/');
   const lastSlash = normalizedFilePath.lastIndexOf('/');
@@ -160,7 +164,7 @@ export function resolveLocalResourcePath(filePath: string | undefined, resourceU
   const resourcePath = decoded;
   const joined = `${directory}${resourcePath}`;
   const hasLeadingSlash = joined.startsWith('/');
-  const parts = normalizePathParts(joined.split('/'));
+  const parts = normalizePathParts(joined.split('/'), /^[A-Za-z]:\//.test(joined));
   const normalized = `${hasLeadingSlash ? '/' : ''}${parts.join('/')}`;
 
   // Path-traversal guard: refuse resolved paths that land inside sensitive

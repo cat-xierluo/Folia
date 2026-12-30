@@ -178,9 +178,17 @@ fn read_opened_document_bytes(path: &Path) -> Result<Vec<u8>, String> {
     ));
   }
 
-  // 先用 metadata 拦截超大文件，避免读入后才发现 OOM。
-  let metadata = std::fs::metadata(path)
+  // 文件名、符号链接及 .. 不能改变已经检查的目标类型和路径边界。
+  let canonical = canonical_allowed_document_path(path)?;
+  if !is_openable_document_path(&canonical) {
+    return Err("unsupported document type".into());
+  }
+  // 先用 metadata 拦截非普通文件和超大文件，避免阻塞或读入后才发现 OOM。
+  let metadata = std::fs::metadata(&canonical)
     .map_err(|error| format!("failed to read document: {error}"))?;
+  if !metadata.is_file() {
+    return Err("document must be a regular file".into());
+  }
   if metadata.len() > MAX_OPENED_DOCUMENT_BYTES {
     // 该文案被前端 fileService 的 OVERSIZED_FILE_PATTERN 匹配以决定是否弹原生提示；
     // 改文案时需同步 src/services/fileService.test.ts 的 BACKEND_OVERSIZED_FILE_ERROR（ISS-159）。
@@ -191,7 +199,7 @@ fn read_opened_document_bytes(path: &Path) -> Result<Vec<u8>, String> {
     ));
   }
 
-  std::fs::read(path)
+  std::fs::read(&canonical)
     .map_err(|error| format!("failed to read document: {error}"))
     .and_then(|bytes| ensure_read_back_complete(bytes.len(), metadata.len()).map(|()| bytes))
 }
@@ -227,14 +235,14 @@ fn read_opened_document(path: String) -> Result<tauri::ipc::Response, String> {
 #[tauri::command]
 fn write_opened_document(path: String, content: String) -> Result<(), String> {
   let path = PathBuf::from(path);
-  validate_writable_document(&path)?;
+  let target = validate_writable_document(&path)?;
 
-  std::fs::write(&path, content).map_err(|error| format!("failed to write document: {error}"))
+  std::fs::write(&target, content).map_err(|error| format!("failed to write document: {error}"))
 }
 
 /// 校验「可写文档」目标路径：绝对路径 + 可写扩展名白名单 + denied-root 黑名单。
 /// ISS-172 抽出的共享校验链（write_opened_document / write_binary_export 复用）。
-fn validate_writable_document(path: &Path) -> Result<(), String> {
+fn validate_writable_document(path: &Path) -> Result<PathBuf, String> {
   if !is_absolute_path(path) {
     return Err(format!("path must be absolute: {}", path.display()));
   }
@@ -249,7 +257,56 @@ fn validate_writable_document(path: &Path) -> Result<(), String> {
       path.display()
     ));
   }
-  Ok(())
+  let target = resolve_allowed_write_target(path)?;
+  if !is_writable_document_path(&target) {
+    return Err("unsupported document type".into());
+  }
+  Ok(target)
+}
+
+/// 解析实际目标并复查文档 / 监听路径黑名单；先检查表层路径以保持原拒绝语义。
+fn canonical_allowed_document_path(path: &Path) -> Result<PathBuf, String> {
+  if is_denied_root(path) {
+    return Err(format!("path is on the denied roots list: {}", path.display()));
+  }
+  let canonical = std::fs::canonicalize(path)
+    .map_err(|error| format!("failed to resolve document path: {error}"))?;
+  if is_denied_root(&canonical) {
+    return Err(format!("path is on the denied roots list: {}", canonical.display()));
+  }
+  Ok(canonical)
+}
+
+/// 真正注册监听时复核实际路径，但继续使用原登记键。
+/// 取消监听不需要文件仍存在，不能把此步骤放到通用路径键解析里。
+fn validate_watch_registration(raw: &str) -> Result<PathBuf, String> {
+  let key = validate_watch_path(raw)?;
+  canonical_allowed_document_path(&key)?;
+  Ok(key)
+}
+
+/// 已有目标跟随合法链接解析；新文件必须位于可解析且允许的父目录。
+/// 悬空链接不是新文件，拒绝解析错误，而不是绕过校验后写入链接所指位置。
+fn resolve_allowed_write_target(path: &Path) -> Result<PathBuf, String> {
+  match std::fs::symlink_metadata(path) {
+    Ok(_) => {
+      let canonical = canonical_allowed_document_path(path)?;
+      if !std::fs::metadata(&canonical).map_err(|error| format!("failed to stat document: {error}"))?.is_file() {
+        return Err("document must be a regular file".into());
+      }
+      Ok(canonical)
+    }
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+      let parent = path.parent().ok_or_else(|| "document parent directory is missing".to_string())?;
+      let file_name = path.file_name().ok_or_else(|| "document file name is missing".to_string())?;
+      let parent = canonical_allowed_document_path(parent)?;
+      if !parent.is_dir() {
+        return Err("document parent must be a directory".into());
+      }
+      Ok(parent.join(file_name))
+    }
+    Err(error) => Err(format!("failed to inspect document path: {error}")),
+  }
 }
 
 /// 二进制导出落盘（ISS-201）：Word 导出（.docx）等由「导出对话框选择的
@@ -292,7 +349,11 @@ fn write_export_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     ));
   }
 
-  std::fs::write(path, bytes).map_err(|error| format!("failed to write export: {error}"))
+  let target = resolve_allowed_write_target(path)?;
+  if !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("docx")) {
+    return Err("unsupported export extension for resolved document".into());
+  }
+  std::fs::write(&target, bytes).map_err(|error| format!("failed to write export: {error}"))
 }
 
 /// 解码 `x-folia-export-path` header（前端 `encodeURIComponent` 的逆）。
@@ -559,7 +620,9 @@ const MEDIA_DENY_PATH_PREFIXES: &[&str] = &[
 const MEDIA_DENY_PATH_SEGMENTS: &[&str] = &[".ssh", ".gnupg", ".aws"];
 
 fn is_media_denied_path(path: &Path) -> bool {
-  let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+  let Some(normalized) = security_path_string(path) else {
+    return true;
+  };
   if normalized.is_empty() {
     return true;
   }
@@ -617,7 +680,7 @@ fn read_media_as_data_url(path: String) -> Result<String, String> {
     ));
   }
 
-  let mime = media_mime_type(&media_path)
+  media_mime_type(&media_path)
     .ok_or_else(|| format!("unsupported media extension: {path}"))?;
 
   let canonical = std::fs::canonicalize(&media_path)
@@ -629,9 +692,14 @@ fn read_media_as_data_url(path: String) -> Result<String, String> {
     ));
   }
 
-  let size = std::fs::metadata(&canonical)
-    .map_err(|error| format!("failed to stat media file: {error}"))?
-    .len();
+  let mime = media_mime_type(&canonical)
+    .ok_or_else(|| format!("unsupported media extension: {}", canonical.display()))?;
+  let metadata = std::fs::metadata(&canonical)
+    .map_err(|error| format!("failed to stat media file: {error}"))?;
+  if !metadata.is_file() {
+    return Err("media must be a regular file".into());
+  }
+  let size = metadata.len();
   if size > MAX_MEDIA_BYTES {
     return Err(format!(
       "media file exceeds the {MAX_MEDIA_BYTES}-byte limit: {size} bytes ({path})"
@@ -676,9 +744,15 @@ fn read_presentation_resource(path: String) -> Result<tauri::ipc::Response, Stri
     ));
   }
 
-  let size = std::fs::metadata(&canonical)
-    .map_err(|error| format!("failed to stat resource file: {error}"))?
-    .len();
+  if presentation_resource_mime(&canonical).is_none() {
+    return Err(format!("unsupported resource extension: {}", canonical.display()));
+  }
+  let metadata = std::fs::metadata(&canonical)
+    .map_err(|error| format!("failed to stat resource file: {error}"))?;
+  if !metadata.is_file() {
+    return Err("resource must be a regular file".into());
+  }
+  let size = metadata.len();
   if size > MAX_MEDIA_BYTES {
     return Err(format!(
       "resource file exceeds the {MAX_MEDIA_BYTES}-byte limit: {size} bytes ({path})"
@@ -704,8 +778,8 @@ const DENY_PATH_PREFIXES: &[&str] = &[
   "/system",
   "/system/volumes",
   // Windows 路径，统一小写比较。
-  "c:\\windows",
-  "c:\\$recycle.bin",
+  "c:/windows",
+  "c:/$recycle.bin",
 ];
 
 /// 跨平台绝对路径判定。
@@ -728,30 +802,37 @@ fn is_absolute_path(path: &Path) -> bool {
     && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
+/// 安全比较使用统一分隔符和大小写；Windows canonicalize 返回 verbatim path
+/// （例如 //?/C:/...）。设备命名空间、非普通 verbatim 路径默认拒绝。
+fn security_path_string(path: &Path) -> Option<String> {
+  let mut normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+  if normalized.starts_with("//./") {
+    return None;
+  }
+  if let Some(rest) = normalized.strip_prefix("//?/") {
+    if let Some(unc) = rest.strip_prefix("unc/") {
+      normalized = format!("//{unc}");
+    } else if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes().get(2) == Some(&b'/') {
+      normalized = rest.to_owned();
+    } else {
+      return None;
+    }
+  }
+  Some(normalized)
+}
+
 /// 路径命中系统级黑名单前缀（大小写不敏感，跨平台分隔符）。
 fn is_denied_root(path: &Path) -> bool {
-  // 先把整体 lower 处理，再去掉尾部分隔符影响。
-  let raw = path.to_string_lossy();
-  let normalized = raw.trim_end_matches(['/', '\\']).to_ascii_lowercase();
-  // Linux/macOS 根目录 `/` 单独处理：trim 后为空串。
+  let Some(normalized) = security_path_string(path) else {
+    return true;
+  };
+  let normalized = normalized.trim_end_matches('/');
   if normalized.is_empty() {
     return true;
   }
-  for prefix in DENY_PATH_PREFIXES {
-    if normalized == *prefix {
-      return true;
-    }
-    // Windows 路径用 `\`；macOS/Linux 路径用 `/`；同时接受两种分隔符，
-    // 让 `C:\Windows\foo` 也能匹配前缀 `c:\windows`（去掉末尾 `\` 后
-    // `c:\windows` + `\foo` 视为 `c:\windows\foo` 的子路径）。
-    if normalized.starts_with(prefix)
-      && normalized.len() > prefix.len()
-      && matches!(normalized.as_bytes()[prefix.len()], b'\\' | b'/')
-    {
-      return true;
-    }
-  }
-  false
+  DENY_PATH_PREFIXES.iter().any(|prefix| {
+    normalized == *prefix || normalized.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+  })
 }
 
 /// 注册和取消监听使用同一个路径键。取消监听不需要目标仍存在。
@@ -829,7 +910,7 @@ fn release_window_watches(state: &AppState, owner: &str) {
 /// 错误通过 `watch:error` emit 而非 panic，确保 watcher 后台任务异常不拖垮应用。
 #[tauri::command]
 fn watch_path(path: String, window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
-  let canonical = validate_watch_path(&path)?;
+  let canonical = validate_watch_registration(&path)?;
   let owner = window.label();
   let state = app.state::<AppState>();
   if add_watch_owner(&state, &canonical, owner) {
@@ -1869,6 +1950,99 @@ mod tests {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "# updated");
 
     let _ = std::fs::remove_file(path);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn path_guard_rejects_document_and_export_symlinks_to_unsupported_files() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_path("document-io-alias");
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("fixture.txt");
+    std::fs::write(&target, b"unchanged").unwrap();
+    let document = dir.join("alias.md");
+    let export = dir.join("alias.docx");
+    symlink(&target, &document).unwrap();
+    symlink(&target, &export).unwrap();
+
+    let read_denied = read_opened_document_bytes(&document).is_err();
+    let write_denied = write_opened_document(document.to_string_lossy().into_owned(), "new".into()).is_err();
+    let export_denied = write_export_bytes(&export, b"new").is_err();
+    let unchanged = std::fs::read(&target).unwrap() == b"unchanged";
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(read_denied && write_denied && export_denied && unchanged,
+      "real target must satisfy the same type whitelist");
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn path_guard_rejects_alias_of_denied_parent_before_io() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_path("denied-parent-alias");
+    std::fs::create_dir_all(&dir).unwrap();
+    let alias = dir.join("alias");
+    symlink("/etc", &alias).unwrap();
+    // Only exercise validation; never attempt to read/write a system file.
+    let document = alias.join("folio-validation-only.md");
+    let write_denied = validate_writable_document(&document).is_err();
+    let watch_denied = validate_watch_registration(&alias.to_string_lossy()).is_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(write_denied && watch_denied, "canonical parent and watched directory must be checked");
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn path_guard_preserves_supported_links_and_rejects_dangling_links() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_path("document-valid-alias");
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("real.md");
+    std::fs::write(&target, b"before").unwrap();
+    let link = dir.join("alias.md");
+    symlink(&target, &link).unwrap();
+    assert_eq!(read_opened_document_bytes(&link).unwrap(), b"before");
+    write_opened_document(link.to_string_lossy().into_owned(), "after".into()).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"after");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    let missing = dir.join("missing.md");
+    let dangling = dir.join("dangling.md");
+    symlink(&missing, &dangling).unwrap();
+    assert!(write_opened_document(dangling.to_string_lossy().into_owned(), "unsafe".into()).is_err());
+    assert!(!missing.exists());
+
+    let aliased_parent = dir.join("parent");
+    symlink(&dir, &aliased_parent).unwrap();
+    let new_path = aliased_parent.join("new.md");
+    write_opened_document(new_path.to_string_lossy().into_owned(), "new".into()).unwrap();
+    assert_eq!(std::fs::read(dir.join("new.md")).unwrap(), b"new");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn path_guard_rejects_windows_separator_and_verbatim_path_forms() {
+    for raw in [r"C:/Windows/System32/demo.md", r"\\?\C:\Windows\demo.md"] {
+      assert!(is_denied_root(Path::new(raw)), "{raw}");
+      assert!(is_media_denied_path(Path::new(raw)), "{raw}");
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn path_guard_rejects_media_alias_of_unsupported_file() {
+    use std::os::unix::fs::symlink;
+    let dir = media_test_dir("unsupported-alias");
+    let target = dir.join("fixture.txt");
+    std::fs::write(&target, b"fixture").unwrap();
+    let image = dir.join("alias.png");
+    let presentation = dir.join("alias.json");
+    symlink(&target, &image).unwrap();
+    symlink(&target, &presentation).unwrap();
+    let image_denied = read_media_as_data_url(image.to_string_lossy().into_owned()).is_err();
+    let presentation_denied = read_presentation_resource(presentation.to_string_lossy().into_owned()).is_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(image_denied && presentation_denied);
   }
 
   // ──────── ISS-162 文件监听安全模式单测 ────────
