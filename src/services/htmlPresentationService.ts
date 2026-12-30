@@ -234,14 +234,26 @@ function mimeTypeForPath(path: string): string {
       return 'image/webp';
     case 'avif':
       return 'image/avif';
+    case 'bmp':
+      return 'image/bmp';
+    case 'ico':
+      return 'image/x-icon';
     case 'mp4':
       return 'video/mp4';
     case 'webm':
       return 'video/webm';
+    case 'ogv':
+      return 'video/ogg';
     case 'mp3':
       return 'audio/mpeg';
     case 'wav':
       return 'audio/wav';
+    case 'ogg':
+      return 'audio/ogg';
+    case 'm4a':
+      return 'audio/mp4';
+    case 'aac':
+      return 'audio/aac';
     case 'woff':
       return 'font/woff';
     case 'woff2':
@@ -320,6 +332,7 @@ async function inlineBinaryElementAttribute(
   attributeName: string,
   filePath: string | undefined,
   readFile: ReadPresentationFile,
+  onMediaFailure?: (reason: string) => void,
 ) {
   await Promise.all(elements.map(async (element) => {
     const value = element.getAttribute(attributeName);
@@ -331,11 +344,25 @@ async function inlineBinaryElementAttribute(
       // Only migrate legacy binary media references; do not grant new legacy
       // script, stylesheet, or arbitrary presentation-file access.
       if (!path || !/\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg|mp4|webm|ogv|mp3|wav|ogg|m4a|aac)$/i.test(path)) {
+        onMediaFailure?.('unavailable');
         return;
       }
     }
-    const resource = await readLocalResource(filePath, legacy ?? value, readFile);
-    if (!resource) return;
+    if (legacy === undefined && /^(?:asset:|https?:\/\/asset\.localhost(?:[/:?#]|$))/i.test(value.trim())) {
+      onMediaFailure?.('unavailable');
+      return;
+    }
+    const path = resolveLocalResourcePath(filePath, legacy ?? value);
+    if (!path) {
+      if (legacy !== undefined || isRelativeLocalUrl(value)) onMediaFailure?.('unavailable');
+      return;
+    }
+    let resource: { path: string; data: Uint8Array | ArrayBuffer };
+    try { resource = { path, data: await readFile(path) }; }
+    catch (error) {
+      onMediaFailure?.(String(error).includes('exceeds the') ? 'oversize' : 'unavailable');
+      return;
+    }
 
     const mimeType = mimeTypeForPath(resource.path);
     element.setAttribute(attributeName, `data:${mimeType};base64,${bytesToBase64(resource.data)}`);
@@ -346,10 +373,11 @@ async function inlineBinaryResources(
   doc: Document,
   filePath: string | undefined,
   readFile: ReadPresentationFile,
+  onMediaFailure?: (reason: string) => void,
 ) {
   await Promise.all([
-    inlineBinaryElementAttribute(Array.from(doc.querySelectorAll('img[src], source[src], video[src], audio[src]')), 'src', filePath, readFile),
-    inlineBinaryElementAttribute(Array.from(doc.querySelectorAll('video[poster]')), 'poster', filePath, readFile),
+    inlineBinaryElementAttribute(Array.from(doc.querySelectorAll('img[src], source[src], video[src], audio[src]')), 'src', filePath, readFile, onMediaFailure),
+    inlineBinaryElementAttribute(Array.from(doc.querySelectorAll('video[poster]')), 'poster', filePath, readFile, onMediaFailure),
   ]);
 }
 
@@ -357,6 +385,7 @@ async function inlineLocalResources(
   source: string,
   filePath: string | undefined,
   readFile: ReadPresentationFile,
+  onMediaFailure?: (reason: string) => void,
 ): Promise<string> {
   if (!filePath) return source;
 
@@ -364,7 +393,7 @@ async function inlineLocalResources(
   await Promise.all([
     inlineScriptResources(doc, filePath, readFile),
     inlineStylesheetResources(doc, filePath, readFile),
-    inlineBinaryResources(doc, filePath, readFile),
+    inlineBinaryResources(doc, filePath, readFile, onMediaFailure),
   ]);
 
   return `<!doctype html>\n${doc.documentElement.outerHTML}`;
@@ -417,9 +446,9 @@ export function createHtmlPresentationDocument(
 
 export async function createHtmlPresentationDocumentWithLocalResources(
   source: string,
-  options: { filePath?: string; readFile: ReadPresentationFile },
+  options: { filePath?: string; readFile: ReadPresentationFile; onMediaFailure?: (reason: string) => void },
 ): Promise<string> {
-  const inlinedSource = await inlineLocalResources(source, options.filePath, options.readFile);
+  const inlinedSource = await inlineLocalResources(source, options.filePath, options.readFile, options.onMediaFailure);
   return createHtmlPresentationDocument(inlinedSource, { filePath: options.filePath });
 }
 

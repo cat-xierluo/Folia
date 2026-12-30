@@ -32,7 +32,11 @@ const inflightMedia = new Map<string, Promise<string | null>>();
 // sanitize 都会触发 resolveLocalImages，一个 404 / 超限 / 不支持的图
 // 若每次都重新 invoke 会反复空读盘；TTL 窗口内直接短路，过期后自然
 // 重试，给临时性错误（文件被占用、上次超限后已缩小）恢复机会。
-const negativeCache = new Map<string, number>();
+const negativeCache = new Map<string, { at: number; reason: string }>();
+
+const AUDIO_VIDEO_MIME: Record<string, string> = { mp4: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', aac: 'audio/aac' };
+export const LOCAL_MEDIA_FAILURE_EVENT = 'folia-local-media-failure';
+const resolutionEpoch = new WeakMap<HTMLElement, number>();
 const NEGATIVE_CACHE_TTL_MS = 30_000;
 
 async function readMediaAsDataUrl(absolutePath: string): Promise<string | null> {
@@ -47,22 +51,35 @@ async function readMediaAsDataUrl(absolutePath: string): Promise<string | null> 
     return null;
   }
   const failedAt = negativeCache.get(absolutePath);
-  if (failedAt !== undefined && Date.now() - failedAt < NEGATIVE_CACHE_TTL_MS) {
+  if (failedAt !== undefined && Date.now() - failedAt.at < NEGATIVE_CACHE_TTL_MS) {
     return null;
   }
   const request = (async () => {
     try {
-      const dataUrl = await invoke<string>('read_media_as_data_url', { path: absolutePath });
+      const ext = absolutePath.split('.').pop()?.toLowerCase() ?? '';
+      const mime = Object.hasOwn(AUDIO_VIDEO_MIME, ext) ? AUDIO_VIDEO_MIME[ext] : undefined;
+      let dataUrl: string;
+      if (mime) {
+        const data = await invoke<ArrayBuffer | Uint8Array | number[]>('read_presentation_resource', { path: absolutePath, mediaOnly: true });
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        dataUrl = `data:${mime};base64,${btoa(binary)}`;
+      } else {
+        dataUrl = await invoke<string>('read_media_as_data_url', { path: absolutePath });
+      }
       if (dataUrlCache.size >= DATA_URL_CACHE_LIMIT) dataUrlCache.clear();
       dataUrlCache.set(absolutePath, dataUrl);
       negativeCache.delete(absolutePath);
       return dataUrl;
-    } catch {
+    } catch (error) {
       // 命令 Err（超限 / 不支持扩展名 / 不存在 / denied root）→ 记入负
       // 缓存后保留原 src（编辑器按既有占位逻辑显示）。失败只缓存 TTL
       // 窗口，不进成功缓存。
       if (negativeCache.size >= DATA_URL_CACHE_LIMIT) negativeCache.clear();
-      negativeCache.set(absolutePath, Date.now());
+      negativeCache.set(absolutePath, { at: Date.now(), reason: String(error).includes('exceeds the') ? 'oversize' : 'unavailable' });
       return null;
     }
   })();
@@ -98,12 +115,17 @@ function isExternalOrDataUrl(rawSrc: string): boolean {
 }
 
 /** Resolve a single relative URL to a data URL, or `null` if it must be left as-is. */
-async function resolveSingleUrl(rawSrc: string, filePath: string): Promise<string | null> {
+async function resolveSingleUrl(rawSrc: string, filePath: string, onFailure?: (reason: string) => void): Promise<string | null> {
   const legacy = legacyAssetResourceUrl(rawSrc);
-  if (legacy === undefined && isExternalOrDataUrl(rawSrc)) return null;
+  if (legacy === undefined && isExternalOrDataUrl(rawSrc)) {
+    if (/^(?:asset:|https?:\/\/asset\.localhost(?:[/:?#]|$))/i.test(rawSrc.trim())) onFailure?.('unavailable');
+    return null;
+  }
   const absolutePath = resolveLocalResourcePath(filePath, legacy ?? rawSrc);
-  if (!absolutePath) return null;
-  return readMediaAsDataUrl(absolutePath);
+  if (!absolutePath) { onFailure?.('unavailable'); return null; }
+  const result = await readMediaAsDataUrl(absolutePath);
+  if (result === null) onFailure?.(negativeCache.get(absolutePath)?.reason ?? 'unavailable');
+  return result;
 }
 
 /**
@@ -122,7 +144,7 @@ function getVditorIrImageMarkerSource(image: Element): string | null {
 const SRCSET_DESCRIPTOR_PATTERN = /^\d+(\.\d+)?[wx]$/;
 
 /** Resolve every candidate URL inside a `srcset` attribute (`./a.webp 1x, ./b.webp 2x`). */
-async function resolveSrcset(raw: string, filePath: string): Promise<string> {
+async function resolveSrcset(raw: string, filePath: string, onFailure: (reason: string) => void): Promise<string> {
   const candidates = await Promise.all(
     raw.split(',').map(async (candidate) => {
       const trimmed = candidate.trim();
@@ -137,7 +159,7 @@ async function resolveSrcset(raw: string, filePath: string): Promise<string> {
         urlPart = trimmed.slice(0, lastSpace);
         descriptor = trimmed.slice(lastSpace + 1);
       }
-      const resolved = await resolveSingleUrl(urlPart, filePath);
+      const resolved = await resolveSingleUrl(urlPart, filePath, onFailure);
       if (resolved === null) return trimmed; // external / traversal-protected — keep original
       return descriptor ? `${resolved} ${descriptor}` : resolved;
     }),
@@ -146,10 +168,10 @@ async function resolveSrcset(raw: string, filePath: string): Promise<string> {
 }
 
 /** Resolve relative `url(...)` references inside CSS (inline `style` or `<style>` text). */
-async function resolveCssUrls(text: string, filePath: string): Promise<string> {
+async function resolveCssUrls(text: string, filePath: string, onFailure: (reason: string) => void): Promise<string> {
   const replacements = await Promise.all(
     Array.from(text.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g)).map(async (match) => {
-      const resolved = await resolveSingleUrl(match[2], filePath);
+      const resolved = await resolveSingleUrl(match[2], filePath, onFailure);
       return resolved === null ? null : { full: match[0], resolved };
     }),
   );
@@ -166,7 +188,7 @@ async function resolveCssUrls(text: string, filePath: string): Promise<string> {
  * can be displayed by the WebView (ISS-206: via the controlled media command,
  * not the asset protocol).
  *
- * Covers `<img src>`, `<source src>`, `<video poster>`, `srcset` candidates
+ * Covers `<img src>`, `<source src>`, `<video src>`, `<audio src>`, `<video poster>`, `srcset` candidates
  * (`<img>` / `<source>`), and CSS `background-image: url(...)` (both inline
  * `style` attributes and `<style>` blocks). Each relative path is resolved
  * against the currently-open file's directory, then loaded through the
@@ -182,26 +204,54 @@ export async function resolveLocalImages(
   container: HTMLElement,
   filePath: string | undefined,
 ): Promise<void> {
-  if (!filePath) return;
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+  if (!filePath) {
+    const unresolved = Array.from(container.querySelectorAll('img, source, video, audio')).some((el) =>
+      ['src', 'poster'].some((attr) => {
+        const raw = el.getAttribute(attr);
+        return Boolean(el.getAttribute(`data-folia-legacy-${attr}`) || (raw && (!isExternalOrDataUrl(raw) || /^asset:/i.test(raw))));
+      }),
+    );
+    if (unresolved) container.dispatchEvent(new CustomEvent(LOCAL_MEDIA_FAILURE_EVENT, { detail: 'unavailable' }));
+    return;
+  }
+
+  const epoch = (resolutionEpoch.get(container) ?? 0) + 1;
+  resolutionEpoch.set(container, epoch);
+  let failure = '';
+  const reportFailure = (reason: string) => {
+    if (reason === 'oversize' || !failure) failure = reason;
+  };
 
   // Single-attribute media sources. Query all img nodes because Vditor's
   // post-render sanitizer may have removed an already-resolved src; in that
   // case the original relative destination is recovered from its IR marker.
   const singleAttrSelectors: Array<{ selector: string; attr: string }> = [
     { selector: 'img', attr: 'src' },
-    { selector: 'source[src]', attr: 'src' },
-    { selector: 'video[poster]', attr: 'poster' },
+    { selector: 'source[src], source[data-folia-legacy-src]', attr: 'src' },
+    { selector: 'video[src], audio[src], video[data-folia-legacy-src], audio[data-folia-legacy-src]', attr: 'src' },
+    { selector: 'video[poster], video[data-folia-legacy-poster]', attr: 'poster' },
   ];
   const singleAttrTasks: Array<Promise<void>> = [];
   for (const { selector, attr } of singleAttrSelectors) {
     container.querySelectorAll(selector).forEach((el) => {
-      const raw = el.getAttribute(attr)
+      const handoff = el.getAttribute(`data-folia-legacy-${attr}`);
+      let legacyValue: string | null = null;
+      if (handoff !== null) {
+        try { legacyValue = decodeURIComponent(handoff); } catch { reportFailure('unavailable'); }
+      }
+      const raw = el.getAttribute(attr) ?? legacyValue
         ?? (selector === 'img' ? getVditorIrImageMarkerSource(el) : null);
       if (!raw) return;
       singleAttrTasks.push(
-        resolveSingleUrl(raw, filePath).then((resolved) => {
-          if (resolved !== null) el.setAttribute(attr, resolved);
+        resolveSingleUrl(raw, filePath, reportFailure).then((resolved) => {
+          if (resolved !== null && (el.getAttribute(attr) === raw || !el.hasAttribute(attr))) {
+            el.setAttribute(attr, resolved);
+            el.removeAttribute(`data-folia-legacy-${attr}`);
+            if (el instanceof HTMLSourceElement && el.parentElement instanceof HTMLMediaElement && el.isConnected) {
+              el.parentElement.load();
+            }
+          }
         }),
       );
     });
@@ -212,7 +262,7 @@ export async function resolveLocalImages(
     const raw = el.getAttribute('srcset');
     if (!raw) return;
     srcsetTasks.push(
-      resolveSrcset(raw, filePath).then((resolved) => {
+      resolveSrcset(raw, filePath, reportFailure).then((resolved) => {
         if (resolved !== raw) el.setAttribute('srcset', resolved);
       }),
     );
@@ -223,7 +273,7 @@ export async function resolveLocalImages(
     const style = el.getAttribute('style');
     if (!style || !style.includes('url(')) return;
     styleTasks.push(
-      resolveCssUrls(style, filePath).then((resolved) => {
+      resolveCssUrls(style, filePath, reportFailure).then((resolved) => {
         if (resolved !== style) el.setAttribute('style', resolved);
       }),
     );
@@ -234,11 +284,14 @@ export async function resolveLocalImages(
     const text = styleEl.textContent;
     if (!text || !text.includes('url(')) return;
     styleBlockTasks.push(
-      resolveCssUrls(text, filePath).then((resolved) => {
+      resolveCssUrls(text, filePath, reportFailure).then((resolved) => {
         if (resolved !== text) styleEl.textContent = resolved;
       }),
     );
   });
 
   await Promise.all([...singleAttrTasks, ...srcsetTasks, ...styleTasks, ...styleBlockTasks]);
+  if (resolutionEpoch.get(container) === epoch) {
+    container.dispatchEvent(new CustomEvent(LOCAL_MEDIA_FAILURE_EVENT, { detail: failure }));
+  }
 }

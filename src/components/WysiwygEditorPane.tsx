@@ -1,3 +1,4 @@
+import { useLocalMediaWarning } from '../hooks/useLocalMediaWarning';
 import { diagnosticLog } from '../services/diagnosticLog';
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
@@ -66,7 +67,7 @@ const FOLIA_LOCKED_VALUE = 'table';
 const FOLIA_TRIGGER_ATTR = 'data-folia-viewer-bound';
 const ICON_SIZE = 14;
 const ICON_STROKE_WIDTH = 1.6;
-const LOCAL_MEDIA_NODE_SELECTOR = 'img, source[src], source[srcset], video[poster], [style*="url("], style';
+const LOCAL_MEDIA_NODE_SELECTOR = 'img, source, video, audio, [style*="url("], style';
 // ISS-217：banner 最多渲染的图片诊断明细条数。代理黑洞场景 43 张图同时
 // 挂起会把 80px/条的占位堆成 3000px+ 的墙，截断为 3 条 + 汇总行。
 const MAX_VISIBLE_IMAGE_DIAGNOSTICS = 3;
@@ -665,6 +666,7 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
   );
   const imageAssetStore = useImageAssetStore();
   const hostRef = useRef<HTMLDivElement>(null);
+  const localMediaWarning = useLocalMediaWarning(hostRef, documentId ?? filePath);
   // ISS-190：代码块复制按钮 overlay 层（与 host 同级，在 pane 内）。
   // 按钮由 codeBlockCopyService append 到此 div，**绝不进入 Vditor IR DOM**，
   // 避免 editor.getValue() 经 Lute 反序列化把按钮写回 markdown 污染文档。
@@ -1716,6 +1718,7 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
 
   return (
     <div className="wysiwyg-editor-pane" aria-label={t('editorAriaLabel')}>
+      {localMediaWarning && <div role="status">{localMediaWarning}</div>}
       {imageDiagnostics.length > 0 && (
         <div className="wysiwyg-editor-diagnostics" data-testid="wysiwyg-editor-diagnostics">
           {imageDiagnostics.slice(0, MAX_VISIBLE_IMAGE_DIAGNOSTICS).map((d, i) => (

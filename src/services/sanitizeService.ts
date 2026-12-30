@@ -130,8 +130,28 @@ export function sanitizeHtml(html: string): string {
  *
  * 入参是 Lute 已转义的 HTML 字符串（Vditor transform 钩子传入）。
  */
+export function preserveLegacyMediaReferences(renderedHtml: string): string {
+  // 旧内部协议不直接加载；先转为惰性展示属性，清洗后由受控媒体读取器处理。
+  // 只影响渲染副本，原 Markdown / HTML 不在此处改写。
+  if (/asset:/i.test(renderedHtml)) {
+    const template = document.createElement('template');
+    template.innerHTML = renderedHtml;
+    template.content.querySelectorAll('img[src], source[src], video[src], audio[src], video[poster]').forEach((el) => {
+      for (const attr of ['src', 'poster']) {
+        const value = el.getAttribute(attr);
+        if (value && /^asset:/i.test(value.trim())) {
+          el.setAttribute(`data-folia-legacy-${attr}`, encodeURIComponent(value));
+          el.removeAttribute(attr);
+        }
+      }
+    });
+    renderedHtml = template.innerHTML;
+  }
+  return renderedHtml;
+}
+
 export function sanitizeForVditor(renderedHtml: string): string {
-  return sanitizeWithSmil(renderedHtml, {
+  return sanitizeWithSmil(preserveLegacyMediaReferences(renderedHtml), {
     // 同时启用 html / svg / svgFilters profile：保留 svg 及子元素、滤镜，
     // 同时剥离 script、on* 事件处理器、危险协议与属性。
     USE_PROFILES: { html: true, svg: true, svgFilters: true },

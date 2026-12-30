@@ -109,6 +109,19 @@ describe('htmlPresentationService', () => {
     expect(html).toContain(url('/Users/demo/docs/old.js'));
   });
 
+  it('reports oversize and unmigratable media without altering the source', async () => {
+    const input = '<video src="./big.mp4"></video><img src="asset://localhost/relative.png">';
+    const reasons: string[] = [];
+    const result = await createHtmlPresentationDocumentWithLocalResources(input, {
+      filePath: '/case/deck.html',
+      readFile: async () => { throw new Error('resource file exceeds the 20971520-byte limit'); },
+      onMediaFailure: (reason) => reasons.push(reason),
+    });
+    expect(reasons.sort()).toEqual(['oversize', 'unavailable']);
+    expect(result).toContain('src="./big.mp4"');
+    expect(input).toBe('<video src="./big.mp4"></video><img src="asset://localhost/relative.png">');
+  });
+
   it('does not resolve external, data, anchor, or protocol-relative resource URLs', () => {
     expect(resolveLocalResourcePath('/Users/demo/decks/case.html', 'https://example.test/a.js')).toBeUndefined();
     expect(resolveLocalResourcePath('/Users/demo/decks/case.html', 'data:text/plain,ok')).toBeUndefined();

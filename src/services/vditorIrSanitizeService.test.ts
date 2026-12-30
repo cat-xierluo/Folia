@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import 'vditor/dist/js/lute/lute.min.js';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   FOLIA_IR_HTML_ALIGN_CENTER_CLASS,
@@ -31,6 +32,22 @@ function createIrHtml(markdown: string): { lute: LuteInstance; html: string } {
 }
 
 describe('sanitizeVditorIrHtml', () => {
+  it('旧媒体展示地址转换后，真实 Lute 的 IR 正文往返不变', () => {
+    const source = `<video controls src="asset://localhost/${encodeURIComponent('/case/clip.mp4')}"></video>`;
+    const { lute, html } = createIrHtml(source);
+    const baseline = lute.VditorIRDOM2Md(html);
+    const sanitized = sanitizeVditorIrHtml(html);
+    const root = document.createElement('div');
+    root.innerHTML = sanitized.html;
+    const video = root.querySelector('video');
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute('data-folia-legacy-src')).toContain('asset%3A');
+    video?.setAttribute('src', `data:video/mp4;base64,${readFileSync('src/services/__fixtures__/media-241/clip.mp4').toString('base64')}`);
+    video?.removeAttribute('data-folia-legacy-src');
+    expect(lute.VditorIRDOM2Md(root.innerHTML)).toBe(baseline);
+    expect(baseline.trim()).toBe(source);
+  });
+
   it('同步清理 html-block marker，避免 VditorIRDOM2Md 保存时还原危险源码', () => {
     const { lute, html } = createIrHtml([
       '<div>',

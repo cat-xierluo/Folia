@@ -1,3 +1,4 @@
+import { useLocalMediaWarning } from '../hooks/useLocalMediaWarning';
 import { useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, FileOutput, X } from 'lucide-react';
 import { useSettings } from '../hooks/useSettings';
@@ -476,6 +477,7 @@ export function WordPaperPreviewPane({
   filePath,
 }: WordPaperPreviewPaneProps) {
   const measureRef = useRef<HTMLDivElement>(null);
+  const localMediaWarning = useLocalMediaWarning(measureRef, filePath);
   const pagesRef = useRef<HTMLDivElement>(null);
   const presetPickerRef = useRef<HTMLDivElement>(null);
   const presetListboxRef = useRef<HTMLDivElement>(null);
@@ -679,6 +681,7 @@ export function WordPaperPreviewPane({
 
   return (
     <aside className="word-preview-panel" aria-label={t('wordPreviewAria')}>
+      {localMediaWarning && <div role="status">{localMediaWarning}</div>}
       <div className="word-preview-header">
         <div className="word-preview-preset-picker" ref={presetPickerRef}>
           <button

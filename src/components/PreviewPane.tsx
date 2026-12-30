@@ -1,3 +1,4 @@
+import { useLocalMediaWarning } from '../hooks/useLocalMediaWarning';
 import { useDeferredValue, useEffect, useMemo, useRef } from 'react';
 import '../styles/preview.css';
 import type { TocItem } from '../types/document';
@@ -21,6 +22,7 @@ type PreviewPaneProps = {
 
 export function PreviewPane({ source, tocIds, wideTables = false, renderMode = 'markdown', filePath }: PreviewPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const localMediaWarning = useLocalMediaWarning(containerRef, filePath);
   const shellRef = useRef<HTMLDivElement>(null);
   const deferredSource = useDeferredValue(source);
   const deferredTocIds = useDeferredValue(tocIds);
@@ -149,6 +151,7 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
         '--preview-latin-font-family': previewLatinFontFamily,
       } as React.CSSProperties}
     >
+      {localMediaWarning && <div role="status">{localMediaWarning}</div>}
       <div
         ref={containerRef}
         className={`vditor-reset preview-content ${wideTables ? 'html-table-preview-content' : ''}`}

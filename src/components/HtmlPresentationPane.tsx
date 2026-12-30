@@ -29,6 +29,7 @@ export function HtmlPresentationPane({ source, filePath, onBack }: HtmlPresentat
   const settings = useSettings();
   const t = (key: Parameters<typeof translate>[1]) => translate(settings.locale, key);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [mediaWarning, setMediaWarning] = useState<{ key: string; warning: string } | null>(null);
   const srcDoc = useMemo(
     () => buildHtmlPresentationSrcDoc(source, filePath),
     // refreshToken 是刻意的刷新信号：即便 source/filePath 不变，刷新时也要重建 srcDoc。
@@ -58,6 +59,11 @@ export function HtmlPresentationPane({ source, filePath, onBack }: HtmlPresentat
       .then((readFile) => createHtmlPresentationDocumentWithLocalResources(source, {
         filePath,
         readFile,
+        onMediaFailure: (reason) => {
+          if (!cancelled) setMediaWarning((previous) => ({ key: srcDocKey, warning: reason === 'oversize' || (previous?.key === srcDocKey && previous.warning.includes('20 MiB'))
+            ? '部分本地媒体无法加载或迁移，可能超过 20 MiB；请检查文件大小、位置、格式和访问权限。'
+            : '部分本地媒体无法加载或迁移；请检查文件位置、格式和访问权限。' }));
+        },
       }))
       .then((doc) => {
         if (!cancelled) setInlinedSrcDoc({ key: srcDocKey, doc });
@@ -174,6 +180,7 @@ export function HtmlPresentationPane({ source, filePath, onBack }: HtmlPresentat
           </button>
         </div>
       </div>
+      {mediaWarning?.key === srcDocKey && <div role="status">{mediaWarning.warning}</div>}
       <iframe
         key={`html-presentation-frame-${refreshToken}`}
         ref={iframeRef}

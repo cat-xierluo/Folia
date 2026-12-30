@@ -637,8 +637,7 @@ fn is_media_denied_path(path: &Path) -> bool {
   false
 }
 
-/// 扩展名 → MIME 白名单。仅图片位图/矢量（`<img>` 中的 SVG 由浏览器禁用
-/// 脚本，安全）；音视频如有需要另行评估（播放器内存模型不同）。
+/// 扩展名 → MIME 白名单。编辑器图片读取仅支持图片。
 fn media_mime_type(path: &Path) -> Option<&'static str> {
   let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
   Some(match ext.as_str() {
@@ -721,7 +720,7 @@ fn read_media_as_data_url(path: String) -> Result<String, String> {
 /// 校验链复用媒体命令：绝对路径 + 媒体黑名单（含 /private/var 等）+
 /// 扩展名白名单 + 大小上限 + canonicalize 双重校验。
 #[tauri::command]
-fn read_presentation_resource(path: String) -> Result<tauri::ipc::Response, String> {
+fn read_presentation_resource(path: String, media_only: Option<bool>) -> Result<tauri::ipc::Response, String> {
   let resource_path = PathBuf::from(&path);
   if !is_absolute_path(&resource_path) {
     return Err(format!("resource path must be absolute: {path}"));
@@ -746,6 +745,14 @@ fn read_presentation_resource(path: String) -> Result<tauri::ipc::Response, Stri
 
   if presentation_resource_mime(&canonical).is_none() {
     return Err(format!("unsupported resource extension: {}", canonical.display()));
+  }
+  // 普通编辑 / 阅读媒体只复用既有音视频范围；不可通过后缀差异读取演示脚本等。
+  if media_only.unwrap_or(false) {
+    let original = presentation_resource_mime(&resource_path);
+    let resolved = presentation_resource_mime(&canonical);
+    if original != resolved || !matches!(resolved, Some("video/mp4" | "video/webm" | "video/ogg" | "audio/mpeg" | "audio/wav" | "audio/ogg" | "audio/mp4" | "audio/aac")) {
+      return Err("resource is not an allowed audio or video type".into());
+    }
   }
   let metadata = std::fs::metadata(&canonical)
     .map_err(|error| format!("failed to stat resource file: {error}"))?;
@@ -2040,7 +2047,7 @@ mod tests {
     symlink(&target, &image).unwrap();
     symlink(&target, &presentation).unwrap();
     let image_denied = read_media_as_data_url(image.to_string_lossy().into_owned()).is_err();
-    let presentation_denied = read_presentation_resource(presentation.to_string_lossy().into_owned()).is_err();
+    let presentation_denied = read_presentation_resource(presentation.to_string_lossy().into_owned(), None).is_err();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(image_denied && presentation_denied);
   }
@@ -2943,11 +2950,38 @@ mod tests {
     let decoded = base64::engine::general_purpose::STANDARD
       .decode(url.rsplit(',').next().unwrap()).unwrap();
     assert_eq!(decoded, payload);
-    match read_presentation_resource(path).unwrap().body().unwrap() {
+    match read_presentation_resource(path, None).unwrap().body().unwrap() {
       tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, payload),
       _ => panic!("expected raw presentation resource bytes"),
     }
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn presentation_audio_video_media_only_preserves_limits_and_bytes() {
+    use tauri::ipc::IpcResponse;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/folia-test-media-241");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, payload) in [
+      ("clip.mp4", &include_bytes!("../../src/services/__fixtures__/media-241/clip.mp4")[..]),
+      ("silence.wav", &include_bytes!("../../src/services/__fixtures__/media-241/silence.wav")[..]),
+    ] {
+      let path = dir.join(name);
+      std::fs::write(&path, payload).unwrap();
+      let path = path.to_string_lossy().into_owned();
+      match read_presentation_resource(path.clone(), Some(true)).unwrap().body().unwrap() {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, payload),
+        _ => panic!("expected raw media bytes"),
+      }
+      assert!(read_media_as_data_url(path).is_err());
+    }
+    let unsupported = dir.join("notes.js");
+    std::fs::write(&unsupported, b"ordinary text").unwrap();
+    assert!(read_presentation_resource(unsupported.to_string_lossy().into_owned(), Some(true)).is_err());
+    let oversized = dir.join("large.mp4");
+    std::fs::File::create(&oversized).unwrap().set_len(MAX_MEDIA_BYTES + 1).unwrap();
+    let error = read_presentation_resource(oversized.to_string_lossy().into_owned(), Some(true)).err().expect("oversized media must be rejected");
+    assert!(error.contains("exceeds the"));
   }
 
   /// 白名单外扩展名拒绝（任意二进制不可读出）。
