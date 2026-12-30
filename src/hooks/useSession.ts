@@ -330,6 +330,11 @@ export function useSession(
     dispatch({ type: 'recordRecentFile', file });
   }, []);
 
+  const newDraft = useCallback(() => {
+    diagnosticLog.record('tab-open');
+    dispatch({ type: 'newDraft' });
+  }, []);
+
   // ISS-88：TabBar「+」专用——新增占位标签（欢迎页状态）；空占位无 path，不记录最近文件。
   const newBlankTab = useCallback(() => {
     dispatch({ type: 'newBlankTab' });
@@ -468,6 +473,7 @@ export function useSession(
     // 最近一次会话持久化失败的时间戳（null = 正常）。StatusBar 据此提示 ISS-198。
     persistFailedAt,
     openInNewTab,
+    newDraft,
     newBlankTab,
     switchTab,
     closeTab,
