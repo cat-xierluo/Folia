@@ -337,3 +337,67 @@ it('尖括号本地图片含空格及标题时读取正确路径并嵌入原图'
   expect(media).toHaveLength(1);
   expect(await media[0].async('uint8array')).toEqual(red);
 });
+
+it.each([
+  ['引用式', '![图][pic]\n\n[pic]: blob:synthetic-missing'],
+  ['多行 alt', '![多行\n图片](blob:synthetic-missing)'],
+  ['嵌套 alt', '![多层 [说明]](blob:synthetic-missing)'],
+  ['实体地址', '![图](b&#108;ob:synthetic-missing)'],
+  ['转义地址', '![图](blob\\:synthetic-missing)'],
+  ['HTML 表格', '<table><tr><td><img src="b&#108;ob:synthetic-missing"></td></tr></table>'],
+])('%s 临时图片不支持时保存前报错', async (_label, text) => {
+  await expect(exportToWord(text, 'a.md', undefined, '/synthetic/a.md')).rejects.toMatchObject({ problem: expect.stringMatching(/missing|unsupportedPlacement/) });
+  expect(mock.save).not.toHaveBeenCalled();
+});
+
+it('合法转义及实体路径按 Markdown 语义读取本地图并嵌入', async () => {
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: Record<string, unknown> | ArrayBuffer) => {
+    if (cmd === 'write_binary_export') { output = args as ArrayBuffer; return; }
+    if (cmd === 'read_presentation_resource') {
+      expect((args as Record<string, unknown>).path).toBe('/synthetic/a(b)&c.png');
+      return red.buffer;
+    }
+    throw new Error('unexpected IPC');
+  });
+  await exportToWord('![图](./a\\(b\\)&amp;c.png)', 'a.md', undefined, '/synthetic/a.md');
+  const zip = await JSZip.loadAsync(output!);
+  expect(await zip.file(/^word\/media\/.+\.png$/)[0].async('uint8array')).toEqual(red);
+});
+
+it('代码及普通链接中的 blob 不被当作图片', async () => {
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  let output: ArrayBuffer | undefined;
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => {
+    if (cmd !== 'write_binary_export') throw new Error('unexpected IPC');
+    output = args;
+  });
+  await exportToWord('`![x](blob:missing)`\n\n```\n![x](blob:missing)\n```\n\n[普通链接](blob:missing)', 'a.md');
+  const zip = await JSZip.loadAsync(output!);
+  expect(zip.file(/^word\/media\//)).toHaveLength(0);
+  expect(mock.save).toHaveBeenCalledOnce();
+});
+
+it('已注册内存图片的实体地址可捕获并实际嵌入，引用式位置则阻止保存', async () => {
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: red, desiredName: 'a.png', mime: 'image/png' });
+  const url = inserted.asset.objectUrl;
+  const encoded = url.replace('blob:', 'b&#108;ob&#58;');
+  const text = `![图](${encoded})`;
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => {
+    if (cmd !== 'write_binary_export') throw new Error('unexpected IPC');
+    output = args;
+  });
+  try {
+    await exportToWord(text, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, text));
+    const zip = await JSZip.loadAsync(output!);
+    expect(await zip.file(/^word\/media\/.+\.png$/)[0].async('uint8array')).toEqual(red);
+    mock.save.mockClear();
+    const reference = `![图][ref]\n\n[ref]: ${encoded}`;
+    await expect(exportToWord(reference, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, reference))).rejects.toMatchObject({ problem: 'unsupportedPlacement', lines: [1] });
+    expect(mock.save).not.toHaveBeenCalled();
+  } finally { store.clear(); }
+});

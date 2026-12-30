@@ -1,12 +1,15 @@
+import { markdownBlobImageReferences } from '../markdownImagePathNormalizer';
 import type { ImageAsset, ImageAssetStore } from '../imageAssetService';
 
 export type WordPendingImages = ReadonlyMap<string, Pick<ImageAsset, 'bytes' | 'mime'>>;
 export type PendingWordImageProblem = 'missing' | 'unsupported' | 'tooLarge' | 'invalid' | 'unsupportedPlacement';
 export class PendingWordImageError extends Error {
   readonly problem: PendingWordImageProblem;
-  constructor(problem: PendingWordImageProblem) {
+  readonly lines: number[];
+  constructor(problem: PendingWordImageProblem, lines: number[] = []) {
     super(problem);
     this.problem = problem;
+    this.lines = lines;
   }
 }
 
@@ -25,9 +28,9 @@ const MAX_WORD_MEMORY_IMAGE_BYTES = 20 * 1024 * 1024;
 /** 导出开始时只记录该正文引用的内存资源；不持久化、不读取其他文档或磁盘。 */
 export function captureWordPendingImages(store: ImageAssetStore, content: string): WordPendingImages {
   const images = new Map<string, Pick<ImageAsset, 'bytes' | 'mime'>>();
-  if (!content.includes('blob:')) return images;
+  const references = markdownBlobImageReferences(content);
   for (const asset of store.list()) {
-    if (asset.objectUrl.startsWith('blob:') && content.includes(asset.objectUrl)) {
+    if (references.has(asset.objectUrl)) {
       // Store 不会修改已注册图片的原始字节；仅保留本次调用的资源引用，避免复制大图。
       images.set(asset.objectUrl, { bytes: asset.bytes, mime: asset.mime });
     }

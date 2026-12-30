@@ -33,7 +33,7 @@ import {
 } from './chart-handler';
 import { findHtmlTableBlocks } from '../htmlTableBlockService';
 import { getWordPendingImage, PendingWordImageError, type WordPendingImages } from './pendingImage';
-import { markdownBlobImageReferences, markdownFenceClose, markdownFenceOpen, markdownImagesInText } from '../markdownImagePathNormalizer';
+import { decodeMarkdownImageDestination, markdownBlobImageReferences, markdownFenceClose, markdownFenceOpen, markdownImagesInText } from '../markdownImagePathNormalizer';
 
 interface WordPendingExport {
   images?: WordPendingImages;
@@ -69,15 +69,18 @@ async function markdownToDocxInner(
   const config = preset ?? getPreset(DEFAULT_PRESET_ID);
 
   // 1. 预处理：去除 HTML 注释
-  const processed = content.replace(/<!--[\s\S]*?-->/g, '');
+  const processed = content.replace(/<!--[\s\S]*?-->/g, (comment) => comment.replace(/[^\n]/g, ''));
 
   // 2. 状态机 → 段落
   const pendingExport: WordPendingExport = { images: pendingImages, handledBlobImages: new Map() };
   const paragraphs = await parseLines(processed, config, docPath, pendingExport);
-  const references = markdownBlobImageReferences(processed);
+  const locations = new Map<string, number[]>();
+  const references = markdownBlobImageReferences(processed, locations);
   if (references.size !== pendingExport.handledBlobImages.size ||
       [...references].some(([url, count]) => pendingExport.handledBlobImages.get(url) !== count)) {
-    throw new PendingWordImageError('unsupportedPlacement');
+    const lines = [...references].filter(([url, count]) => pendingExport.handledBlobImages.get(url) !== count)
+      .flatMap(([url]) => locations.get(url) ?? []);
+    throw new PendingWordImageError('unsupportedPlacement', [...new Set(lines)].sort((a, b) => a - b));
   }
 
   // 3. 组装文档
@@ -281,7 +284,7 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
     const imgMatch = images.length === 1 && images[0].start === 0 && images[0].end === imageLine.length ? images[0] : undefined;
     if (imgMatch) {
       flushTable();
-      const imgParagraphs = await addImage(imgMatch.destination, imgMatch.alt, config, docPath, pendingExport);
+      const imgParagraphs = await addImage(decodeMarkdownImageDestination(imgMatch.destination), imgMatch.alt, config, docPath, pendingExport);
       paragraphs.push(...imgParagraphs);
       continue;
     }

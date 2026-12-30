@@ -1,3 +1,5 @@
+import { commonmarkLanguage } from '@codemirror/lang-markdown';
+
 /**
  * Markdown 图片目标地址空格归一化（ISS-194）。
  *
@@ -257,17 +259,63 @@ export function markdownImagesInText(text: string): MarkdownImageReference[] {
   return result;
 }
 
-/** 按地址逐项统计正文中的临时图片；与解析器共用图片语法和围栏规则。 */
-export function markdownBlobImageReferences(markdown: string): Map<string, number> {
-  const references = new Map<string, number>();
-  mapImageText(markdown, (text) => {
-    for (const image of markdownImagesInText(text)) {
-      if (/^blob:/i.test(image.destination)) {
-        references.set(image.destination, (references.get(image.destination) ?? 0) + 1);
-      }
-    }
-    return text;
+/** CommonMark 地址先解反斜杠标点，再解 HTML 字符引用。 */
+export function decodeMarkdownImageDestination(value: string): string {
+  const textarea = document.createElement('textarea');
+  return value.replace(/\\([\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])|&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});/g, (match, escaped: string | undefined) => {
+    if (escaped !== undefined) return escaped;
+    textarea.innerHTML = match;
+    return textarea.value;
   });
+}
+
+/** 独立于 Word 行解析器核对真实图片，避免未支持的语法静默丢失临时图。 */
+export function markdownBlobImageReferences(markdown: string, locations?: Map<string, number[]>): Map<string, number> {
+  const references = new Map<string, number>();
+  const definitions = new Map<string, string>();
+  const images: Array<{ destination?: string; label?: string; from: number }> = [];
+  const normalizeLabel = (label: string) => decodeMarkdownImageDestination(label).trim().replace(/\s+/g, ' ').toLowerCase();
+  const add = (url: string, from: number) => {
+    if (!/^blob:/i.test(url)) return;
+    references.set(url, (references.get(url) ?? 0) + 1);
+    if (locations) {
+      const lines = locations.get(url) ?? [];
+      lines.push(markdown.slice(0, from).split('\n').length);
+      locations.set(url, lines);
+    }
+  };
+  const source = (from: number, to: number) => markdown.slice(from, to);
+  const destination = (raw: string) => decodeMarkdownImageDestination(raw.startsWith('<') && raw.endsWith('>') ? raw.slice(1, -1) : raw);
+  commonmarkLanguage.parser.parse(markdown).iterate({
+    enter(node) {
+      if (node.name === 'LinkReference') {
+        const label = node.node.getChild('LinkLabel');
+        const url = node.node.getChild('URL');
+        if (label && url) {
+          const key = normalizeLabel(source(label.from + 1, label.to - 1));
+          if (!definitions.has(key)) definitions.set(key, destination(source(url.from, url.to)));
+        }
+        return false;
+      }
+      if (node.name === 'Image') {
+        const url = node.node.getChild('URL');
+        const label = node.node.getChild('LinkLabel');
+        const marks = node.node.getChildren('LinkMark');
+        const alt = marks.length >= 2 ? source(marks[0].to, marks[1].from) : '';
+        const reference = label ? source(label.from + 1, label.to - 1) : alt;
+        images.push(url ? { destination: destination(source(url.from, url.to)), from: node.from } : { label: normalizeLabel(reference || alt), from: node.from });
+        return false;
+      }
+      if (node.name === 'HTMLBlock' || node.name === 'HTMLTag') {
+        // template 内容惰性解析，不附着 DOM，也不触发图片加载。
+        const template = document.createElement('template');
+        template.innerHTML = source(node.from, node.to);
+        for (const img of template.content.querySelectorAll('img[src]')) add(img.getAttribute('src') ?? '', node.from);
+        return false;
+      }
+    },
+  });
+  for (const image of images) add(image.destination ?? definitions.get(image.label ?? '') ?? '', image.from);
   return references;
 }
 

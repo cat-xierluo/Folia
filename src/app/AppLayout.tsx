@@ -630,7 +630,7 @@ export function AppLayout() {
       ]);
       const locale = getSettings().locale;
       const detail = action === 'export' && error instanceof PendingWordImageError
-        ? translate(locale, pendingWordImageMessageKey(error.problem))
+        ? translate(locale, pendingWordImageMessageKey(error.problem)) + (error.lines.length ? ` (L${error.lines.join(', L')})` : '')
         : error instanceof Error ? error.message : String(error);
       const prefix = action === 'open' ? 'ioErrorOpenPrefix' : action === 'export' ? 'ioErrorExportPrefix' : 'ioErrorSavePrefix';
       await message(translate(locale, prefix) + detail, {
