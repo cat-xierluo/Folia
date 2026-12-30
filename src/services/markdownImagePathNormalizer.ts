@@ -201,6 +201,18 @@ export function hasPendingManagedImage(markdown: string): boolean {
   return pending;
 }
 
+/** 仅供导出核对 Markdown blob 图片（包括已改 alt 的图片）；跳过代码和普通链接。 */
+export function countMarkdownBlobImages(markdown: string): number {
+  if (!/blob:/iu.test(markdown)) return 0;
+  let count = 0;
+  mapImageText(markdown, (text) => {
+    const pattern = /(?<!\\)!\[[^\]\r\n]*\]\(blob:[^\s)]+\)/giu;
+    while (pattern.exec(text)) count++;
+    return text;
+  });
+  return count;
+}
+
 function mapImageText(markdown: string, transform: (text: string) => string): string {
   if (!markdown || !markdown.includes('](')) return markdown;
 
