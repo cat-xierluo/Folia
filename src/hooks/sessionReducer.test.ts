@@ -9,6 +9,7 @@ import {
 import type { SessionState, Tab } from '../types/session';
 import { MAX_TABS, MAX_RECENT_FILES } from '../types/session';
 import { createEmptyFile } from '../types/document';
+import { loadSession, saveSession } from '../services/sessionStore';
 
 function file(name: string, content = '', dirty = false, path = `/tmp/${name}`) {
   return { ...createEmptyFile(), name, content, dirty, path };
@@ -613,4 +614,118 @@ describe('降级草稿重读与另存恢复', () => {
     const state = stateWith([tab]);
     expect(sessionReducer(state, { type: 'markPathInvalid', id: tab.id })).toBe(state);
   });
+});
+
+describe('#22 新草稿的来源标签', () => {
+  const openDraft = (state: SessionState) => sessionReducer(state, { type: 'newDraft' });
+  const close = (state: SessionState, id = state.activeTabId, confirmed = true) => sessionReducer(state, { type: 'closeTab', id, confirmed });
+
+  it('直接新建并放弃时回到发起标签，嵌套空草稿逐层返回', () => {
+    const a = makeTabFromFile(file('a.md'));
+    const other = makeTabFromFile(file('other.md'));
+    const first = openDraft(stateWith([a, other], a.id));
+    const firstId = first.activeTabId;
+    const second = openDraft(first);
+    expect(close(second).activeTabId).toBe(firstId);
+    expect(close(close(second)).activeTabId).toBe(a.id);
+  });
+
+  it('+ 欢迎页新建继承发起标签；欢迎页自身关闭也返回来源', () => {
+    const a = makeTabFromFile(file('a.md'));
+    const other = makeTabFromFile(file('other.md'));
+    const welcome = sessionReducer(stateWith([a, other], a.id), { type: 'newBlankTab' });
+    expect(close(welcome).activeTabId).toBe(a.id);
+    const draft = openDraft(welcome);
+    expect(draft.tabs.some((t) => t.id === welcome.activeTabId)).toBe(false);
+    expect(close(draft).activeTabId).toBe(a.id);
+  });
+
+  it('来源欢迎页被替换时不留下失效或指向自身的来源', () => {
+    const initial = bootstrapSession(stateWith([]));
+    const draft = openDraft(initial);
+    expect(draft.tabs).toHaveLength(1);
+    expect(close(draft).tabs[0].isPlaceholder).toBe(true);
+  });
+
+  it('来源先关闭时回退末尾；关闭非活动草稿不改变焦点', () => {
+    const a = makeTabFromFile(file('a.md'));
+    const b = makeTabFromFile(file('b.md'));
+    const draft = openDraft(stateWith([a, b], a.id));
+    const draftId = draft.activeTabId;
+    const removedOrigin = close(draft, a.id);
+    expect(close(removedOrigin).activeTabId).toBe(b.id);
+    const switched = sessionReducer(draft, { type: 'switchTab', id: b.id });
+    expect(close(switched, draftId).activeTabId).toBe(b.id);
+  });
+
+  it('首次保存后关闭遵循普通标签语义，异步及同步更新均如此', () => {
+    const a = makeTabFromFile(file('a.md'));
+    const b = makeTabFromFile(file('b.md'));
+    const draft = openDraft(stateWith([a, b], a.id));
+    const tab = draft.tabs.find((t) => t.id === draft.activeTabId)!;
+    const saved = file('saved.md');
+    const variants = [
+      sessionReducer(draft, { type: 'replaceFileIfUnchanged', id: tab.id, expected: tab.file, file: saved }),
+      sessionReducer(draft, { type: 'updateFile', id: tab.id, updater: () => saved }),
+      sessionReducer(draft, { type: 'updateActiveFile', updater: () => saved }),
+    ];
+    for (const state of variants) {
+      expect(state.tabs.find((t) => t.id === tab.id)?.originTabId).toBeUndefined();
+      expect(close(state).activeTabId).toBe(b.id);
+      const unpathed = sessionReducer(state, { type: 'updateActiveFile', updater: (f) => ({ ...f, path: '' }) });
+      expect(close(unpathed).activeTabId).toBe(b.id);
+    }
+  });
+
+  it('普通有路径文档关闭仍回退末尾，未确认的 dirty 草稿不关闭', () => {
+    const a = makeTabFromFile(file('a.md'));
+    const b = makeTabFromFile(file('b.md'));
+    const opened = sessionReducer(stateWith([a, b], a.id), { type: 'openInNewTab', file: file('c.md') });
+    expect(close(opened).activeTabId).toBe(b.id);
+    const draft = openDraft(stateWith([a, b], a.id));
+    const dirty = sessionReducer(draft, { type: 'updateActiveFile', updater: (f) => ({ ...f, dirty: true, content: '草稿' }) });
+    expect(close(dirty, dirty.activeTabId, false)).toBe(dirty);
+    expect(close(dirty).activeTabId).toBe(a.id);
+  });
+
+  it.each(['direct', 'welcome'] as const)('达到上限时 %s 优先保留发起标签及 dirty、冲突标签', (method) => {
+    const origin = makeTabFromFile(file('origin.md'));
+    const dirty = makeTabFromFile(file('dirty.md', 'draft', true));
+    const conflict = { ...makeTabFromFile(file('conflict.md')), autoSaveGuard: 'conflict' as const };
+    const rest = Array.from({ length: MAX_TABS - 3 }, (_, i) => makeTabFromFile(file(`rest${i}.md`)));
+    const start = stateWith([origin, dirty, conflict, ...rest], origin.id);
+    const next = method === 'direct' ? openDraft(start) : sessionReducer(start, { type: 'newBlankTab' });
+    expect(next.tabs).toHaveLength(MAX_TABS);
+    expect(next.tabs).toContain(origin);
+    expect(next.tabs).toContain(dirty);
+    expect(next.tabs).toContain(conflict);
+    const draft = method === 'welcome' ? openDraft(next) : next;
+    expect(close(draft).activeTabId).toBe(origin.id);
+  });
+
+  it('除来源外没有可淘汰标签时可回退淘汰来源，保护 dirty 和冲突', () => {
+    const origin = makeTabFromFile(file('origin.md'));
+    const rest = Array.from({ length: MAX_TABS - 1 }, (_, i) => makeTabFromFile(file(`dirty${i}.md`, 'x', true)));
+    const next = openDraft(stateWith([origin, ...rest], origin.id));
+    expect(next.tabs).toHaveLength(MAX_TABS);
+    expect(next.tabs).not.toContain(origin);
+    for (const tab of rest) expect(next.tabs).toContain(tab);
+  });
+});
+
+it('#22 转移移除不是主动关闭草稿，保持原有焦点回退语义', () => {
+  const origin = makeTabFromFile(file('origin.md'));
+  const other = makeTabFromFile(file('other.md'));
+  const draft = sessionReducer(stateWith([origin, other], origin.id), { type: 'newDraft' });
+  const result = sessionReducer(draft, { type: 'removeTabById', id: draft.activeTabId });
+  expect(result.activeTabId).toBe(other.id);
+});
+
+it('#22 会话持久化后仍能返回来源标签', () => {
+  const origin = makeTabFromFile(file('origin.md'));
+  const other = makeTabFromFile(file('other.md'));
+  const draft = sessionReducer(stateWith([origin, other], origin.id), { type: 'newDraft' });
+  expect(saveSession(draft)).toBe(true);
+  const restored = loadSession();
+  expect(sessionReducer(restored, { type: 'closeTab', id: restored.activeTabId, confirmed: true }).activeTabId).toBe(origin.id);
 });
