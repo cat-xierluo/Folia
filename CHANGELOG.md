@@ -8,6 +8,10 @@ All notable changes of this project will be documented in this file.
 
 - 使用 Cmd+N（Windows 和 Linux 上对应 Ctrl+N）直接新建 Markdown 草稿；Windows 和 Linux 打包版的系统快捷键分发尚未实测。标签栏的「+」仍打开欢迎页。关闭空草稿或选择「不保存」后，会优先回到发起新建的标签，保留该标签的最新修改。
 
+### Security
+
+- 更新 JSON 解析、TLS / 证书验证、URL 解析等核心 Rust 依赖的安全补丁版本，保留现有平台依赖图。
+
 ### Fixed
 
 - 编辑器或预览面板加载、渲染失败时，其他面板和标签仍可使用。可以在出错处重试、切换编辑模式或关闭出错的侧栏，无需刷新整个窗口。
