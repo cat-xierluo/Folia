@@ -30,8 +30,10 @@ const updateServiceMock = vi.hoisted(() => ({
 const fileServiceMock = vi.hoisted(() => ({
   openFile: vi.fn().mockResolvedValue(null),
   openPath: vi.fn(),
+  matchesDiskVersion: vi.fn(),
   saveFile: vi.fn(),
   saveFileAs: vi.fn(),
+  isAlreadyNotifiedFileError: vi.fn(() => true),
 }));
 
 // ISS-210:mock persist 服务,观测 autosave 是否真的调用它(而非仅透传)。
@@ -526,10 +528,18 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
 
   it.each(['自动', '手动'])('#227: %s保存已开始准备时检测到外部修改，不写回磁盘', async (mode) => {
     const path = '/Users/demo/conflict.md';
-    const { saveFile } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
+    const { saveFile, matchesDiskVersion } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
     fileServiceMock.saveFile.mockImplementationOnce(saveFile);
     localStorage.setItem('folia-settings', JSON.stringify({ autoSave: mode === '自动' }));
     activateTab(path, true, '未保存草稿');
+    if (mode === '自动') {
+      sessionState.tabs[0].file.lastSavedContent = '原稿';
+      sessionState.tabs[0].file.diskBaseline = 'utf8';
+      fileServiceMock.matchesDiskVersion.mockImplementationOnce(matchesDiskVersion);
+      tauriCoreMock.invoke.mockImplementation(async (cmd: string) =>
+        cmd === 'read_opened_document' ? new TextEncoder().encode('原稿') : [],
+      );
+    }
     let finishPreparation: (result: { replacements: []; failures: [] }) => void = () => {};
     persistMock.persistPendingImageAssets.mockImplementationOnce(
       () => new Promise((resolve) => { finishPreparation = resolve; }),
@@ -616,6 +626,35 @@ describe('AppLayout ISS-188 自动重载外部修改', () => {
 
     expect(fileServiceMock.openPath).toHaveBeenCalledWith(path, expect.any(String));
     expect(sessionState.tabs[0].file.content).toBe('新磁盘内容');
+    expect(fileServiceMock.saveFile).not.toHaveBeenCalled();
+  });
+
+  it('手动重载解码失败时保留编辑并阻止自动保存', async () => {
+    localStorage.setItem('folia-settings', JSON.stringify({ autoSave: true, autoReloadExternalChanges: false }));
+    activateTab('/synthetic/manual.md', false);
+    let rejectRead!: (error: Error) => void;
+    fileServiceMock.openPath.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRead = reject; }));
+    await act(async () => { root.render(<AppLayout />); await flushPromises(); });
+    await act(async () => {
+      host.querySelector('[role="tab"][data-tab="tab-1"]')!.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true }),
+      );
+    });
+    const reload = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+      .find((item) => item.textContent === '重新载入')!;
+    await act(async () => { reload.click(); await flushPromises(); });
+    expect(sessionState.tabs[0].autoSaveGuard).toBe('verify');
+    await act(async () => {
+      sessionState.tabs[0].file = { ...sessionState.tabs[0].file, content: '本地编辑', dirty: true };
+      root.render(<AppLayout />);
+      await flushPromises();
+    });
+    const error = new Error('invalid bytes');
+    error.name = 'InvalidDocumentEncodingError';
+    await act(async () => { rejectRead(error); await flushPromises(); });
+    expect(sessionState.tabs[0].autoSaveGuard).toBe('conflict');
+    expect(sessionState.tabs[0].file.content).toBe('本地编辑');
+    await act(async () => { vi.advanceTimersByTime(1000); await flushPromises(); });
     expect(fileServiceMock.saveFile).not.toHaveBeenCalled();
   });
 
@@ -1110,11 +1149,47 @@ describe('AppLayout ISS-210 autosave 接入图片落盘', () => {
     sessionState.updateCount = 0;
   }
 
+  it.each(['磁盘不同', '缺少基线'])('普通自动保存遇%s时保留草稿并不落盘图片', async (reason) => {
+    activateDirtyTab('/Users/demo/纪要.md', '![img](blob:pending-1)');
+    const { saveFile, matchesDiskVersion } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
+    fileServiceMock.saveFile.mockImplementationOnce(saveFile);
+    if (reason === '磁盘不同') {
+      sessionState.tabs[0].file.diskBaseline = 'utf8';
+      fileServiceMock.matchesDiskVersion.mockImplementationOnce(matchesDiskVersion);
+      tauriCoreMock.invoke.mockImplementation(async (cmd: string) =>
+        cmd === 'read_opened_document' ? new TextEncoder().encode('external') : [],
+      );
+    }
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<AppLayout />);
+        await flushPromises();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(900);
+        await flushPromises();
+      });
+      expect(host.textContent).toContain('文件已在外部修改');
+      expect(sessionState.tabs[0].file.content).toBe('![img](blob:pending-1)');
+      expect(persistMock.persistPendingImageAssets).not.toHaveBeenCalled();
+      expect(tauriCoreMock.invoke).not.toHaveBeenCalledWith('write_opened_document', expect.anything());
+      if (reason === '缺少基线') expect(fileServiceMock.matchesDiskVersion).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it('自动保存先落盘图片，只把替换后的相对路径交给写文件命令', async () => {
     activateDirtyTab('/Users/demo/纪要.md', '![img](blob:pending-1)');
     fileServiceMock.saveFile.mockClear();
-    const { saveFile } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
+    const { saveFile, matchesDiskVersion } = await vi.importActual<typeof import('../services/fileService')>('../services/fileService');
     fileServiceMock.saveFile.mockImplementationOnce(saveFile);
+    fileServiceMock.matchesDiskVersion.mockImplementationOnce(matchesDiskVersion);
+    sessionState.tabs[0].file.diskBaseline = 'utf8';
+    tauriCoreMock.invoke.mockImplementation(async (cmd: string) =>
+      cmd === 'read_opened_document' ? new TextEncoder().encode('old') : [],
+    );
     // persist 返回一条替换:blob:pending-1 → ./纪要.assets/pending-1.png
     persistMock.persistPendingImageAssets.mockResolvedValue({
       replacements: [{ objectUrl: 'blob:pending-1', relativePath: './纪要.assets/pending-1.png' }],
@@ -1139,6 +1214,10 @@ describe('AppLayout ISS-210 autosave 接入图片落盘', () => {
       '/Users/demo/纪要.md',
       '![img](blob:pending-1)',
     );
+    expect(tauriCoreMock.invoke).toHaveBeenCalledWith('read_opened_document', { path: '/Users/demo/纪要.md' });
+    expect(fileServiceMock.matchesDiskVersion).toHaveBeenCalledWith({
+      path: '/Users/demo/纪要.md', content: 'old', diskBaseline: 'utf8',
+    });
     const writes = tauriCoreMock.invoke.mock.calls.filter(([cmd]) => cmd === 'write_opened_document');
     expect(writes).toEqual([['write_opened_document', {
       path: '/Users/demo/纪要.md', content: '![img](./纪要.assets/pending-1.png)',

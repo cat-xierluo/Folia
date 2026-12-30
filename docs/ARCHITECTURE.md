@@ -6,7 +6,7 @@
 |---|---|---|
 | 桌面框架 | Tauri v2 | 2.11.1 |
 | 前端框架 | React + TypeScript | React 19, TS 6 |
-| 构建工具 | Vite | 8 |
+| 构建工具 | Vite | 8.1.x（安全修复最低 8.1.7） |
 | Markdown 编辑/渲染 | Vditor IR + Vditor.preview() | 3.11.2（Lute 引擎） |
 | 源码编辑器 | CodeMirror 6 | @uiw/react-codemirror 4.25 |
 | 文件操作 | Tauri plugin-dialog / plugin-fs | |
@@ -121,7 +121,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 | 文件 | 职责 |
 |------|------|
-| `fileService.ts` | 封装打开、保存和另存为。取得目标路径后，在本窗口按路径串行准备图片和写入正文。取消选择或准备阶段失效时返回原文件对象 |
+| `fileService.ts` | 封装打开、保存和另存为。桌面文本严格按默认编码解码，非法字节停止装载并显示编码指引；不使用替换字符掩盖非法字节。取得目标路径后，在本窗口按路径串行准备图片和写入正文。取消选择或准备阶段失效时返回原文件对象 |
 | `sessionStore.ts` | 保存和读取各窗口的 v1 快照，按可恢复性控制大小。存储失败返回 false，由 `useSession` 通知状态栏 |
 | `fileWatchService.ts` | 订阅 Rust `watch_path` 监听层 emit 的 `watch:changed` / `watch:error` 事件，懒加载 Tauri event listener、解析载荷并分发给前端监听器；非 Tauri 运行时（浏览器 / 测试）自动 no-op（ISS-162） |
 | `tabWindowService.ts` | 多窗口 tear-off / merge-back 的 IPC 封装：`create_tab_window` / `update_tab_window_tabs` / `close_tab_window` invoke + `tab:tear-off` / `tab:merge-back` / `tab:drop-requested` / `session:full-sync` / `window:closed` 事件订阅；懒监听 + 幂等 + payload 校验 + 非 Tauri 短路（ISS-164 / DEC-102） |
@@ -175,6 +175,8 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 ## 启动性能策略
 
+- `AppLayout` 对编辑器、右侧预览、DOCX、HTML 演示及表格弹窗分别设置 `PaneBoundary`。错误只卸载对应子树，编辑模式或标签变化后重新尝试，正文和标签仍由会话管理。边界覆盖 React 渲染及异步模块加载错误，事件回调和编辑器内部异步操作仍由各自的错误处理负责。所见即所得编辑器被卸载时，待上报的输入先同步写入会话，Vditor 销毁时的 blur 回调不再重复提交。
+- `lazyPane` 共享正在加载或已成功的模块。导入失败后，下一次挂载使用新的 `React.lazy` 实例和带重试序号的本地模块地址。生产构建仅在这种重试时读取 Vite 的 `build-manifest.json`，校验分包名，补载清单中的样式并逐个探测静态依赖。静态依赖失败会被浏览器的模块映射记住，此时抛出 `PaneReloadRequired`，由边界提供「重新载入窗口」；会话在页面离开前保存，未保存草稿随之恢复。
 - 首屏只加载应用 shell、Toolbar、StatusBar、WYSIWYG 外壳和少量设置逻辑。
 - Tauri 文件服务从主入口移出，打开、保存、自动保存时才动态加载 dialog/fs 相关代码。
 - CodeMirror 编辑器通过 `React.lazy()` 拆分，仅在用户点击“源码模式”时加载。
@@ -230,10 +232,10 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 - **职责**：检测所有已打开标签对应的文件 / 目录在外部被修改 / 删除，向前端 emit 事件，提示用户「文件已外部修改」并复用 ISS-043 `pathInvalid` 概念决定是否走「重新加载 / 另存为」流程。
 - **后端（`src-tauri/src/lib.rs`）**：
-  - 新增 `watch_path(path)` / `unwatch_path(path)` Tauri command。监听句柄存 `AppState`（`tauri::State<Mutex<HashMap<PathBuf, WatchEntry>>>`），句柄常驻直到 `unwatch_path` 或 app 关闭。
+  - 新增 `watch_path(path)` / `unwatch_path(path)` Tauri command。监听句柄存 `AppState`（`tauri::State<Mutex<HashMap<PathBuf, WatchEntry>>>`），同一实际注册路径共享句柄，按发起 IPC 的窗口登记所有权；最后一个窗口取消监听或销毁后释放。
   - **安全防御**（借鉴 horseMD `src/main/index.js` 系统级 chokidar 配置）：`validate_watch_path` 拒绝相对路径、命中系统根黑名单（`/` `/dev` `/etc` `/system` `/system/volumes` `C:\Windows` `C:\$Recycle.Bin`，大小写不敏感、跨平台分隔符统一）、不存在路径。`is_absolute_path` 在 macOS / Linux 上额外接受 Windows 盘符 `C:\…` 形式，便于跨平台单测。
   - **事件载荷**：`watch:changed` emit `{ path, kind: "modify" | "create" | "remove" }`；监听错误统一通过 `watch:error` 上抛，不 panic。
-  - **不泄漏**：`unwatch_path` 幂等（已取消 / 黑名单 / 不存在路径都返回 Ok）；重复监听同路径覆盖不增加句柄；`WatchEntry::last_event` 为后续 atomic-replace 轮询补 `notify` 漏事件预留去重点。
+  - **不泄漏**：`unwatch_path` 幂等（已取消 / 黑名单 / 不存在路径都返回 Ok）；同窗口重复监听幂等，另一个窗口监听同路径增加所有权而非替换句柄；已删除文件仍可按原路径取消登记；`WatchEntry::last_event` 为后续 atomic-replace 轮询补 `notify` 漏事件预留去重点。
 - **前端（`src/services/fileWatchService.ts`）**：
   - 暴露 `watchFile(path)` / `unwatchFile(path)` / `onWatchChanged(listener)` / `onWatchError(listener)`；事件 listener 懒加载 + 幂等；监听器抛错不打断后续分发。
   - 非 Tauri 运行时（浏览器 / 测试）下 `watchFile` / `unwatchFile` 直接 no-op，方便单测与浏览器模式降级。
@@ -242,6 +244,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 ## 文档保存与会话恢复
 
+- `newDraft` 为未命名草稿记录 `originTabId`，从欢迎页创建时继承该页来源。关闭活动草稿时按 ID 查找仍在本窗口的标签，找不到时沿用末个标签回退规则。来源仅记录 ID，首次保存取得路径后清除。关闭后台草稿不改变当前选择。
 - `Tab.autoSaveGuard` 随标签移交、回收和持久化。`conflict` 暂停自动保存并提示用户，`dismissed` 仅收起提示，重新接管标签时再次提示。`verify` 表示接管文本快照（包括干净标签）后或外部重读尚未生效时，自动保存须在同路径写入队列内先核对磁盘与保存基线。读取失败、缺失旧基线或内容不符时保留本地编辑并提示用户处理。成功采用保存或重读结果后解除保护。撤销至保存基线不会自动解除已知冲突，关闭启动恢复、批量关闭或超出标签上限时也保留这些内容。
 - 按路径记录每次修改通知，包括其他窗口移交或回收时带来的已知冲突。手动保存先保留各监听路径当时的版本，再按实际写入目标判断，覆盖另存为、排队和图片准备。新通知使旧重载结果和仍在准备的同路径保存失效。
 - 若原生写入已经发出，回执到达前又收到通知，须重新读取磁盘。仅当字节与本次写入完全一致且核对期间未再变化时才接受回执。核对被同路径的窗口回收通知打断后，活动标签重新调度自动保存并核对最新版本。
@@ -252,6 +255,8 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 - `sessionStore` 的单标签阈值为 262,144 个 UTF-16 码元，单份快照的 JSON 上限为 2,097,152 个码元。仅已保存、路径有效且没有未决冲突的文本标签可以省略正文。超出总量时优先缩减大标签，按各标签实际序列化长度差计算，无需逐个重写全部 JSON。浏览器配额不足时再尝试只保留可重读文件的路径与元数据。
 - 无路径、未保存或路径无效的草稿优先保留。若这些数据仍超出总量，尽量复用同标签同路径的旧副本，同时更新其余标签并报告失败。状态栏提示出现时，最新草稿可能只在内存中。
 - DOCX 转换结果不写入快照，恢复时重新转换。被省略正文的标签以 `draftPersisted=false` 标记，重读前不能将空占位写回。重读失败标记路径无效，本次不循环重试。具有有效正文但原路径已失效的文档可另存。
+
+- 普通无 guard 的 dirty 标签现在也在同路径写入队列执行实际基线核对（不依赖 watcher 通知）。在图片落盘前拒绝不匹配或不可读取的基线；不做闲置轮询，也不是原子 CAS。
 
 ## 多窗口架构（ISS-164 / DEC-102）
 

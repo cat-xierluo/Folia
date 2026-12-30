@@ -12,6 +12,24 @@ export function makeTabFromFile(file: OpenedFile, isPlaceholder = false): Tab {
   return { id: newTabId(), file, editorMode: 'wysiwyg', rightPanelMode: 'none', draftPersisted: true, isPlaceholder };
 }
 
+// 新标签优先保留发起者，但仍可淘汰没有待恢复内容的发起者。
+function trimTabs(tabs: Tab[], newId: string, originId?: string): Tab[] {
+  while (tabs.length > MAX_TABS) {
+    const eligible = (tab: Tab) => tab.id !== newId && !needsRecovery(tab);
+    let index = tabs.findIndex((tab) => eligible(tab) && tab.id !== originId);
+    if (index === -1) index = tabs.findIndex(eligible);
+    if (index === -1) break;
+    tabs = tabs.filter((_, i) => i !== index);
+  }
+  return tabs;
+}
+
+function withUpdatedFile(tab: Tab, file: OpenedFile): Tab {
+  const updated = { ...tab, file };
+  if (file.path) delete updated.originTabId;
+  return updated;
+}
+
 // 接管干净快照时也可能错过交接期间的修改。首次自动保存前核对磁盘，
 // 仅保留路径的标签则由激活时的重读恢复。新窗口再次提示已知冲突。
 function guardRestoredTab(tab: Tab): Tab {
@@ -118,6 +136,7 @@ export function bootstrapSessionForWindow(
 
 export type SessionAction =
   | { type: 'openInNewTab'; file: OpenedFile }
+  | { type: 'newDraft' }
   // ISS-88：TabBar「+」专用——新增一个占位标签（欢迎页状态），不携带文件。
   | { type: 'newBlankTab' }
   | { type: 'switchTab'; id: string }
@@ -148,35 +167,25 @@ export type SessionAction =
 
 export function sessionReducer(state: SessionState, action: SessionAction): SessionState {
   switch (action.type) {
+    case 'newDraft':
     case 'openInNewTab': {
       const active = state.tabs.find((t) => t.id === state.activeTabId);
-      // 当前 active 是干净占位标签时替换它，避免占位标签累积成「未命名」空标签（I-1）。
-      const replaceActivePlaceholder = !!active?.isPlaceholder && !active.file.dirty;
-      const newTab = makeTabFromFile(action.file);
-      let tabs = replaceActivePlaceholder
+      // 干净欢迎页被消费时，草稿继承欢迎页的来源，不指向被替换的占位标签。
+      const replaceActivePlaceholder = !!active?.isPlaceholder && !needsRecovery(active);
+      const isNewDraft = action.type === 'newDraft';
+      const originId = isNewDraft ? (replaceActivePlaceholder ? active.originTabId : active?.id) : undefined;
+      const newTab = makeTabFromFile(isNewDraft ? createEmptyFile() : action.file);
+      if (originId) newTab.originTabId = originId;
+      const tabs = replaceActivePlaceholder
         ? state.tabs.map((t) => (t.id === state.activeTabId ? newTab : t))
         : [...state.tabs, newTab];
-      // 超上限时只淘汰可以重新打开的旧标签，保留未保存稿及未解决的冲突。
-      while (tabs.length > MAX_TABS) {
-        const idx = tabs.findIndex((t) => t.id !== newTab.id && !needsRecovery(t));
-        if (idx === -1) break;
-        tabs = tabs.filter((_, i) => i !== idx);
-      }
-      return { ...state, tabs, activeTabId: newTab.id };
+      return { ...state, tabs: trimTabs(tabs, newTab.id, originId), activeTabId: newTab.id };
     }
     case 'newBlankTab': {
-      // ISS-88：TabBar「+」= 新增一个占位标签（欢迎页状态），不替换当前 placeholder。
-      // 与 openInNewTab（打开文件 / 欢迎页「新建」进入编辑器）刻意区分：后者在 active
-      // 为干净占位时会替换之以避免占位累积；而「+」是「新建标签页」容器操作，消费掉
-      // 当前欢迎页会把它退化成无内容的空白编辑器，失去「新增」对窗口的意义。
       const placeholder = makeTabFromFile(createEmptyFile(), true);
-      let tabs = [...state.tabs, placeholder];
-      while (tabs.length > MAX_TABS) {
-        const idx = tabs.findIndex((t) => t.id !== placeholder.id && !needsRecovery(t));
-        if (idx === -1) break;
-        tabs = tabs.filter((_, i) => i !== idx);
-      }
-      return { ...state, tabs, activeTabId: placeholder.id };
+      const originId = state.tabs.find((tab) => tab.id === state.activeTabId)?.id;
+      if (originId) placeholder.originTabId = originId;
+      return { ...state, tabs: trimTabs([...state.tabs, placeholder], placeholder.id, originId), activeTabId: placeholder.id };
     }
     case 'switchTab':
       return state.tabs.some((t) => t.id === action.id) ? { ...state, activeTabId: action.id } : state;
@@ -189,8 +198,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         const placeholder = makeTabFromFile(createEmptyFile(), true);
         return { ...state, tabs: [placeholder], activeTabId: placeholder.id };
       }
-      const activeTabId = state.activeTabId === action.id ? tabs[tabs.length - 1].id : state.activeTabId;
-      return { ...state, tabs, activeTabId };
+      if (state.activeTabId !== action.id) return { ...state, tabs };
+      const origin = !tab.file.path && tab.originTabId ? tabs.find((t) => t.id === tab.originTabId) : undefined;
+      return { ...state, tabs, activeTabId: origin?.id ?? tabs[tabs.length - 1].id };
     }
     case 'closeOthers': {
       // 目标不存在时不变（防止菜单期间标签被删导致空 tabs + 幽灵 activeTabId，I-1）。
@@ -217,14 +227,14 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     }
     case 'updateFile': {
       if (state.activeTabId !== action.id) return state;
-      return { ...state, tabs: state.tabs.map((tab) => tab.id === action.id ? { ...tab, file: action.updater(tab.file) } : tab) };
+      return { ...state, tabs: state.tabs.map((tab) => tab.id === action.id ? withUpdatedFile(tab, action.updater(tab.file)) : tab) };
     }
     case 'replaceFileIfUnchanged': {
       // IO 结果只能回填启动时的标签/快照；关闭、编辑或更早的完成已改变快照时丢弃。
       const target = state.tabs.find((tab) => tab.id === action.id);
       if (!target || target.file !== action.expected || action.file === action.expected) return state;
       // 读回空文件也已完成恢复。另存成功后新路径有效，不能沿用旧路径的失败标记。
-      const restored = { ...target, file: action.file, draftPersisted: true };
+      const restored = { ...withUpdatedFile(target, action.file), draftPersisted: true };
       delete restored.pathInvalid;
       // 仅在保存或重读的原快照仍匹配、确实采用结果时解除保护。
       delete restored.autoSaveGuard;
@@ -241,7 +251,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case 'updateActiveFile':
       return {
         ...state,
-        tabs: state.tabs.map((t) => (t.id === state.activeTabId ? { ...t, file: action.updater(t.file) } : t)),
+        tabs: state.tabs.map((t) => (t.id === state.activeTabId ? withUpdatedFile(t, action.updater(t.file)) : t)),
       };
     case 'updateActiveTabMeta':
       return {
