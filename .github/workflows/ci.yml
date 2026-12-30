@@ -146,3 +146,25 @@ jobs:
 
       - name: Run cargo test
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+  release-windows-preflight:
+    name: release dependency preflight (windows)
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install and verify locked frontend dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/ci-native-bindings.test.mjs
+          npm ci --include=optional --no-audit --no-fund
+          git diff --exit-code -- package.json package-lock.json
+          node scripts/ci-native-bindings.mjs verify-host
+          npm run tauri -- --version
+          npm run build

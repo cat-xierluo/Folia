@@ -39,9 +39,10 @@ jobs:
           test "$(git rev-list -n1 "refs/tags/$RELEASE_TAG")" = "$EXPECTED_COMMIT"
           test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
 
-      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
         with:
-          version: 10
+          node-version: '22'
+          cache: 'npm'
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -51,7 +52,15 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - run: pnpm install
+      - name: Install and verify locked frontend dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/ci-native-bindings.test.mjs
+          npm ci --include=optional --no-audit --no-fund
+          git diff --exit-code -- package.json package-lock.json
+          node scripts/ci-native-bindings.mjs verify-host
+          npm run tauri -- --version
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -59,6 +68,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          tauriScript: npm run tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'Folia ${{ github.ref_name }}'
           releaseDraft: true
