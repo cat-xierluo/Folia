@@ -556,7 +556,9 @@ it('普通中文引用式图片与无关 blob 定义不应被误报', async () =
 it.each([
   ['a&amp;b', 'a&b'],
   ['a\\*b', 'a*b'],
-])('引用标签 %s 与 %s 不会因实体或转义被合并', async (ordinary, pending) => {
+  ['a b', 'a\u00a0b'],
+  ['a b', 'a\u3000b'],
+])('引用标签 %s 与 %s 不会因实体、转义或非 ASCII 空格被合并', async (ordinary, pending) => {
   for (const definitions of [
     `[${ordinary}]: ./normal.png\n[${pending}]: blob:synthetic-missing`,
     `[${pending}]: blob:synthetic-missing\n[${ordinary}]: ./normal.png`,
