@@ -32,6 +32,13 @@ import {
   createCodeFallback,
 } from './chart-handler';
 import { findHtmlTableBlocks } from '../htmlTableBlockService';
+import { getWordPendingImage, PendingWordImageError, type WordPendingImages } from './pendingImage';
+import { countMarkdownBlobImages } from '../markdownImagePathNormalizer';
+
+interface WordPendingExport {
+  images?: WordPendingImages;
+  handledBlobImages: number;
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -42,21 +49,22 @@ import { findHtmlTableBlocks } from '../htmlTableBlockService';
  *
  * @param content  Markdown 源文本
  * @param preset   导出预设，未提供时使用默认预设 (legal)
- * @param options  额外选项（docPath 为本次导出的相对资源路径基准）
+ * @param options  本次导出的相对资源路径基准及内存图片快照
  */
 export async function markdownToDocx(
   content: string,
   preset?: PresetConfig,
-  options?: { fileName?: string; docPath?: string },
+  options?: { fileName?: string; docPath?: string; pendingImages?: WordPendingImages },
 ): Promise<Blob> {
   // 图片读取期间可切换标签开始另一份导出；路径必须始终属于本次调用。
-  return markdownToDocxInner(content, preset, options?.docPath);
+  return markdownToDocxInner(content, preset, options?.docPath, options?.pendingImages);
 }
 
 async function markdownToDocxInner(
   content: string,
   preset?: PresetConfig,
   docPath?: string,
+  pendingImages?: WordPendingImages,
 ): Promise<Blob> {
   const config = preset ?? getPreset(DEFAULT_PRESET_ID);
 
@@ -64,7 +72,11 @@ async function markdownToDocxInner(
   const processed = content.replace(/<!--[\s\S]*?-->/g, '');
 
   // 2. 状态机 → 段落
-  const paragraphs = await parseLines(processed, config, docPath);
+  const pendingExport: WordPendingExport = { images: pendingImages, handledBlobImages: 0 };
+  const paragraphs = await parseLines(processed, config, docPath, pendingExport);
+  if (countMarkdownBlobImages(processed) > pendingExport.handledBlobImages) {
+    throw new PendingWordImageError('unsupportedPlacement');
+  }
 
   // 3. 组装文档
   const doc = new Document({
@@ -113,14 +125,14 @@ async function markdownToDocxInner(
 type ParserState = 'normal' | 'code_block' | 'mermaid_block';
 
 // Exported for Word export parser regression tests.
-export async function parseLines(content: string, config: PresetConfig, docPath?: string): Promise<FileChild[]> {
+export async function parseLines(content: string, config: PresetConfig, docPath?: string, pendingExport?: WordPendingExport): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const tableBlocks = findHtmlTableBlocks(content);
   let cursor = 0;
 
   for (const block of tableBlocks) {
     if (block.start > cursor) {
-      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config, docPath));
+      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config, docPath, pendingExport));
     }
 
     paragraphs.push(createHtmlTable(block.html, config));
@@ -128,13 +140,13 @@ export async function parseLines(content: string, config: PresetConfig, docPath?
   }
 
   if (cursor < content.length) {
-    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config, docPath));
+    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config, docPath, pendingExport));
   }
 
   return paragraphs;
 }
 
-async function parseMarkdownLines(content: string, config: PresetConfig, docPath?: string): Promise<FileChild[]> {
+async function parseMarkdownLines(content: string, config: PresetConfig, docPath?: string, pendingExport?: WordPendingExport): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const lines = content.split('\n');
 
@@ -272,7 +284,7 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
     const imgMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
     if (imgMatch) {
       flushTable();
-      const imgParagraphs = await addImage(imgMatch[2], imgMatch[1], config, docPath);
+      const imgParagraphs = await addImage(imgMatch[2], imgMatch[1], config, docPath, pendingExport);
       paragraphs.push(...imgParagraphs);
       continue;
     }
@@ -727,7 +739,12 @@ async function addImage(
   alt: string,
   config: PresetConfig,
   docPath?: string,
+  pendingExport?: WordPendingExport,
 ): Promise<Paragraph[]> {
+  // blob 是内存对象标识，不是磁盘路径。失效的内存图片不应默默生成不完整的 Word。
+  const pending = /^blob:/i.test(url) ? getWordPendingImage(url, pendingExport?.images) : undefined;
+  if (pending && pendingExport) pendingExport.handledBlobImages++;
+  if (pending) alt = alt.replace(/（待落盘）$/u, '');
   const caption = createImageCaption(alt, config);
   // 创建文本占位符（降级方案）
   const createPlaceholder = (): Paragraph =>
@@ -758,7 +775,10 @@ async function addImage(
 
     // Data URI：解析 base64 数据
     const dataUriMatch = url.match(/^data:image\/([a-z+]+);base64,(.+)$/i);
-    if (dataUriMatch) {
+    if (pending) {
+      data = pending.bytes;
+      imageType = pending.type;
+    } else if (dataUriMatch) {
       const mimeSub = dataUriMatch[1].toLowerCase();
       imageType = mimeToDocxType(mimeSub);
       const base64 = dataUriMatch[2];
@@ -835,6 +855,7 @@ async function addImage(
       ...caption,
     ];
   } catch {
+    if (pending) throw new PendingWordImageError('invalid');
     // 读取或解析失败时优雅降级为文本占位符
     return [createPlaceholder(), ...caption];
   }
