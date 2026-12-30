@@ -112,6 +112,19 @@ jobs:
             --workers=1 \
             --reporter=list
 
+      - name: Run production settings chunk regression
+        # 开发服务器不能验证 Vite 生产分包；用独立 preview 端口执行 ISS-185。
+        env:
+          FOLIA_E2E_PRODUCTION: '1'
+        run: |
+          npm run build
+          npx playwright test \
+            --config config/playwright.config.ts \
+            e2e/layout-behavior.spec.ts \
+            --grep @settings-chunk \
+            --workers=1 \
+            --reporter=list
+
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4

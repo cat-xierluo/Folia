@@ -40,6 +40,7 @@
 - [x] 离屏非持久 WKWebView 加载合并版生产入口，以模拟 Tauri 调用交错导出两份 DOCX，实际解包逐件核对 PNG 字节、正文和缺失图片占位符，通过。更新清单三个目标及缺失目标拒绝通过合成夹具验证。
 - [x] 候选最终独立复审 APPROVE，Windows 发布依赖预检通过。准备 PR [#248](https://github.com/cat-xierluo/Folia/pull/248) 的四项 [CI](https://github.com/cat-xierluo/Folia/actions/runs/52730684025) 成功；合并提交 `c7254a53f0459b4c7caea6a2003671d3cd92464d` 的文件树与审查候选相同，主干三项 [CI](https://github.com/cat-xierluo/Folia/actions/runs/52732297458) 成功，Windows 预检按条件跳过。六处版本和既有 updater 配置复核通过。
 - **后续覆盖项** 独立终审提出两个 P3：对发布实际入口 `verify-host` 的版本漂移和模块装载失败追加直接回归；常规 CI 加入生产入口的设置分包回归。本次两个入口的设置用例均已实测通过。原生播放与实际安装、升级另行实测，遵守后台验收边界。
+- [x] **2026-12-30 回归覆盖补齐** 用户要求完成上述两个 P3。使用实际宿主选择的合成模块，分别从旧 `verify` 和发布 `verify-host` CLI 执行成功、错误参数、父包及绑定版本漂移、模块装载失败；常规 Playwright CI 构建并通过生产 preview 执行现有 ISS-185 设置分包回归，明确检查生产分包请求。本地无依赖夹具 8/8、真实 macOS 宿主绑定装载、前端 90 文件 1211 项、类型检查、严格 lint、生产 build 通过；隔离无头 Chromium 开发及生产入口目标用例各 1/1，通过生产标记误接开发入口的反例被正确拒绝。独立复审及候选 CI 以本次 PR 回执为准。
 - [x] 发版准备 PR 的 CI、合并提交和版本校验通过后创建唯一正式 tag，三平台 Draft 安装包、更新清单及标准签名核验通过。
 - [x] 已确认公开 Release 和下载更新地址，验收范围及未实测项如下。
 - **发布回执（2026-12-30）** [Folia v0.8.9](https://github.com/cat-xierluo/Folia/releases/tag/v0.8.9) 于 11:26:03 UTC 正式公开为最新稳定版。Annotated tag 对象 `ecadb9299a1b4fe9647eb4ceea687ef1832ba84f` 指向上述已通过 CI 的主干提交。[Release workflow](https://github.com/cat-xierluo/Folia/actions/runs/52733808156) 三平台构建及清单上传最终四项成功（第 1 次仅 Intel 排队 15 分钟后取消，未运行构建步骤；同标签重试该作业及依赖成功）。

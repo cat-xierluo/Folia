@@ -888,36 +888,41 @@ test('settings modal switches tabs by lazy loading each section on demand (ISS-1
   expect(coldOpenMs).toBeLessThan(1000);
 });
 
-test('settings tab switch keeps the current section visible until the lazy section is ready (ISS-185)', async ({ page }) => {
+test('settings tab switch keeps the current section visible until the lazy section is ready (ISS-185)', {
+  tag: '@settings-chunk',
+}, async ({ page }) => {
   let releaseEditorChunk: (() => void) | undefined;
   const editorChunkReleased = new Promise<void>((resolve) => {
     releaseEditorChunk = resolve;
   });
-  let editorChunkRequested = false;
+  let editorChunkUrl = '';
 
   await page.route(/\/(?:src\/components\/settings\/EditorSection\.tsx|assets\/EditorSection-[^/?]+\.js)(?:\?.*)?$/, async (route) => {
-    editorChunkRequested = true;
+    editorChunkUrl = route.request().url();
     await editorChunkReleased;
     await route.continue();
   });
 
-  await page.goto('/');
-  await page.getByRole('button', { name: '设置' }).click();
-  await expect(page.getByRole('heading', { name: '通用' })).toBeVisible();
-
-  await page.evaluate(() => {
-    const probe = { fallbackFrames: 0 };
-    Object.assign(window, { __settingsSectionSwitchProbe: probe });
-    const sample = () => {
-      if (document.querySelector('.settings-section-loading')) probe.fallbackFrames += 1;
-      requestAnimationFrame(sample);
-    };
-    requestAnimationFrame(sample);
-  });
-
-  await page.getByRole('button', { name: '编辑器', exact: true }).click();
   try {
-    await expect.poll(() => editorChunkRequested).toBe(true);
+    await page.goto('/');
+    await page.getByRole('button', { name: '设置' }).click();
+    await expect(page.getByRole('heading', { name: '通用' })).toBeVisible();
+
+    await page.evaluate(() => {
+      const probe = { fallbackFrames: 0 };
+      Object.assign(window, { __settingsSectionSwitchProbe: probe });
+      const sample = () => {
+        if (document.querySelector('.settings-section-loading')) probe.fallbackFrames += 1;
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    });
+
+    await page.getByRole('button', { name: '编辑器', exact: true }).click();
+    await expect.poll(() => editorChunkUrl).not.toBe('');
+    if (process.env.FOLIA_E2E_PRODUCTION === '1') {
+      expect(editorChunkUrl).toMatch(/\/assets\/EditorSection-[^/?]+\.js(?:\?.*)?$/);
+    }
     await page.waitForTimeout(150);
 
     await expect(page.getByRole('button', { name: '编辑器', exact: true })).toHaveClass(/active/);
