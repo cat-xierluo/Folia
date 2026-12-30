@@ -6,7 +6,7 @@ All notable changes of this project will be documented in this file.
 
 ### Added
 
-- 使用 Cmd+N（Windows 和 Linux 上为 Ctrl+N）直接新建 Markdown 草稿。标签栏的「+」仍打开欢迎页。关闭空草稿或选择「不保存」后，会优先回到发起新建的标签，保留该标签的最新修改。
+- 使用 Cmd+N（Windows 和 Linux 上对应 Ctrl+N）直接新建 Markdown 草稿；Windows 和 Linux 打包版的系统快捷键分发尚未实测。标签栏的「+」仍打开欢迎页。关闭空草稿或选择「不保存」后，会优先回到发起新建的标签，保留该标签的最新修改。
 
 ### Fixed
 
