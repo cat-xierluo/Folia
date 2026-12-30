@@ -280,7 +280,9 @@ export function markdownBlobImageReferences(markdown: string, locations?: Map<st
   const references = new Map<string, number>();
   const definitions = new Map<string, string>();
   const images: Array<{ destination?: string; label?: string; from: number }> = [];
-  const normalizeLabel = (label: string) => unicodeCaseFold(decodeMarkdownImageDestination(label).trim().replace(/\s+/g, ' '));
+  // Reference labels are matched by their original label text and Unicode
+  // folding. Destination escapes/entities have a separate decoding rule.
+  const normalizeLabel = (label: string) => unicodeCaseFold(label.trim().replace(/\s+/g, ' '));
   const add = (url: string, from: number) => {
     if (!/^blob:/i.test(url)) return;
     references.set(url, (references.get(url) ?? 0) + 1);

@@ -552,3 +552,32 @@ it('普通中文引用式图片与无关 blob 定义不应被误报', async () =
   expect(mock.save).toHaveBeenCalledOnce();
   expect(await JSZip.loadAsync(output!)).toBeDefined();
 });
+
+it.each([
+  ['a&amp;b', 'a&b'],
+  ['a\\*b', 'a*b'],
+])('引用标签 %s 与 %s 不会因实体或转义被合并', async (ordinary, pending) => {
+  for (const definitions of [
+    `[${ordinary}]: ./normal.png\n[${pending}]: blob:synthetic-missing`,
+    `[${pending}]: blob:synthetic-missing\n[${ordinary}]: ./normal.png`,
+  ]) {
+    mock.save.mockClear();
+    mock.invoke.mockClear();
+    await expect(exportToWord(`![图][${pending}]\n\n${definitions}`, 'a.md'))
+      .rejects.toMatchObject({ problem: 'unsupportedPlacement', lines: [1] });
+    expect(mock.save).not.toHaveBeenCalled();
+    mock.save.mockResolvedValue('/synthetic/a.docx');
+    let output: ArrayBuffer | undefined;
+    mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+    await exportToWord(`![普通图][${ordinary}]\n\n${definitions}`, 'a.md');
+    expect(mock.save).toHaveBeenCalledOnce();
+    expect(await JSZip.loadAsync(output!)).toBeDefined();
+  }
+});
+
+it('跨 HTMLBlock 注释仅有代码中的字面闭合标记时停止导出，避免吞掉后续正文', async () => {
+  const text = '<div>正文\n<!-- 未闭合备注\n\n```\n字面代码 -->\n```\n\n必须保留的后续正文';
+  await expect(exportToWord(text, 'a.md')).rejects.toThrow('Unclosed HTML comment at line 2');
+  expect(mock.save).not.toHaveBeenCalled();
+  expect(mock.invoke).not.toHaveBeenCalled();
+});

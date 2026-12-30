@@ -84,13 +84,17 @@ function htmlBlockComments(source: string, from: number, to: number, codeRanges:
       const endMatch = /^(?:<!-->|<!--->)|--!?>/g;
       const remainder = source.slice(start);
       let match: RegExpExecArray | null;
-      let end = source.length;
+      let end = -1;
       while ((match = endMatch.exec(remainder))) {
         const position = start + match.index;
         if (!codeRanges.some((range) => position >= range.from && position < range.to)) {
           end = position + match[0].length;
           break;
         }
+      }
+      if (end < 0) {
+        const line = source.slice(0, start).split('\n').length;
+        throw new Error(`Unclosed HTML comment at line ${line}; export stopped to preserve document contents.`);
       }
       let part = start;
       for (const range of codeRanges) {
