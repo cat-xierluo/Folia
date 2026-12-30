@@ -466,3 +466,89 @@ it('缩进代码中的 HTML 表格原样输出，后续普通表格及重复图�
     expect(await zip.file(/^word\/media\/.+\.png$/)[0].async('uint8array')).toEqual(red);
   } finally { store.clear(); }
 });
+
+it('HTMLBlock 内注释不泄露到 DOCX，CRLF 正文及代码中的字面注释保留', async () => {
+  const text = ['<div>普通正文', '<!-- 隐藏备注甲', '隐藏备注乙 -->', '块内正文</div>', '', '```html', '<!-- 围栏字面 -->', '```', '', '    <!-- 缩进字面 -->', '', '最后正文'].join('\r\n');
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+  await exportToWord(text, 'a.md');
+  const zip = await JSZip.loadAsync(output!);
+  const xml = await zip.file('word/document.xml')!.async('string');
+  expect(xml).not.toContain('隐藏备注甲');
+  expect(xml).not.toContain('隐藏备注乙');
+  expect(xml).toContain('普通正文');
+  expect(xml).toContain('块内正文');
+  expect(xml).toContain('最后正文');
+  expect(xml).toContain('&lt;!-- 围栏字面 --&gt;');
+  expect(xml).toContain('&lt;!-- 缩进字面 --&gt;');
+});
+
+it('Unicode 大小写折叠引用图片保存前拒绝，普通链接及代码对照可导出', async () => {
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: red, desiredName: 'a.png', mime: 'image/png' });
+  const definition = `[straße]: ${inserted.asset.objectUrl}`;
+  const image = `![图片][STRASSE]\n\n${definition}`;
+  try {
+    expect(captureWordPendingImages(store, image).has(inserted.asset.objectUrl)).toBe(true);
+    await expect(exportToWord(image, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, image))).rejects.toMatchObject({ problem: 'unsupportedPlacement', lines: [1] });
+    expect(mock.save).not.toHaveBeenCalled();
+    expect(mock.invoke).not.toHaveBeenCalled();
+    let output: ArrayBuffer | undefined;
+    mock.save.mockResolvedValue('/synthetic/a.docx');
+    mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+    const control = `[普通链接][STRASSE]\n\n\`![行内代码][STRASSE]\`\n\n\`\`\`\n![围栏代码][STRASSE]\n\`\`\`\n\n    ![缩进代码][STRASSE]\n\n${definition}`;
+    await exportToWord(control, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, control));
+    expect(mock.save).toHaveBeenCalledOnce();
+    const zip = await JSZip.loadAsync(output!);
+    expect(zip.file(/^word\/media\//)).toHaveLength(0);
+  } finally { store.clear(); }
+});
+
+it('HTMLBlock 只遮盖实际注释，属性和 script 中的字面标记保留', async () => {
+  const text = '<div title="<!-- 属性字面 -->">正文<!-- 私密备注 --></div>\n\n<script>const x = "<!-- 脚本字面 -->";</script>';
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+  await exportToWord(text, 'a.md');
+  const zip = await JSZip.loadAsync(output!);
+  const xml = await zip.file('word/document.xml')!.async('string');
+  expect(xml).not.toContain('私密备注');
+  expect(xml).toContain('属性字面');
+  expect(xml).toContain('脚本字面');
+  expect(xml).toContain('正文');
+});
+
+it.each([
+  ['unicode 定义与 ASCII 图片', '![图][STRASSE]\r\n\r\n[straße]: blob:synthetic-missing', 1],
+  ['unicode 图片与 ASCII 定义', '![图][straße]\n\n[STRASSE]: blob:synthetic-missing', 1],
+  ['希腊字母末尾 sigma', '![图][ΟΣ]\n\n[ος]: blob:synthetic-missing', 1],
+])('%s', async (_label, text, line) => {
+  await expect(exportToWord(text, 'a.md')).rejects.toMatchObject({ problem: 'unsupportedPlacement', lines: [line] });
+  expect(mock.save).not.toHaveBeenCalled();
+  expect(mock.invoke).not.toHaveBeenCalled();
+});
+
+it('跨 HTMLBlock 空行的注释不泄露，同时保留中间代码里的字面闭合标记', async () => {
+  const text = '<div>正文\n<!-- 跨块秘密一\n\n```\n字面代码 -->\n```\n\n跨块秘密二 -->\n</div>\n\n结束正文';
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+  await exportToWord(text, 'a.md');
+  const zip = await JSZip.loadAsync(output!);
+  const xml = await zip.file('word/document.xml')!.async('string');
+  expect(xml).not.toContain('跨块秘密一');
+  expect(xml).not.toContain('跨块秘密二');
+  expect(xml).toContain('字面代码 --&gt;');
+  expect(xml).toContain('结束正文');
+});
+
+it('普通中文引用式图片与无关 blob 定义不应被误报', async () => {
+  const text = '![图片][证据]\n\n![图][STRASSE]\n\n[证据]: ./normal.png\n[STRASSE]: ./normal.png\n[straße]: blob:synthetic-missing\n[other]: blob:synthetic-missing';
+  let output: ArrayBuffer | undefined;
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => { if (cmd === 'write_binary_export') output = args; });
+  await exportToWord(text, 'a.md');
+  expect(mock.save).toHaveBeenCalledOnce();
+  expect(await JSZip.loadAsync(output!)).toBeDefined();
+});

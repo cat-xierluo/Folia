@@ -1,4 +1,10 @@
 import { commonmarkLanguage } from '@codemirror/lang-markdown';
+import { unicodeCaseFold } from './unicodeCaseFold';
+
+/** Lezer 需要 LF 换行；把 CR 替换为空格以保持所有源码偏移。 */
+export function parseCommonmarkSource(markdown: string) {
+  return commonmarkLanguage.parser.parse(markdown.replace(/\r(?=\n)/g, ' '));
+}
 
 /**
  * Markdown 图片目标地址空格归一化（ISS-194）。
@@ -274,7 +280,7 @@ export function markdownBlobImageReferences(markdown: string, locations?: Map<st
   const references = new Map<string, number>();
   const definitions = new Map<string, string>();
   const images: Array<{ destination?: string; label?: string; from: number }> = [];
-  const normalizeLabel = (label: string) => decodeMarkdownImageDestination(label).trim().replace(/\s+/g, ' ').toLowerCase();
+  const normalizeLabel = (label: string) => unicodeCaseFold(decodeMarkdownImageDestination(label).trim().replace(/\s+/g, ' '));
   const add = (url: string, from: number) => {
     if (!/^blob:/i.test(url)) return;
     references.set(url, (references.get(url) ?? 0) + 1);
@@ -287,14 +293,15 @@ export function markdownBlobImageReferences(markdown: string, locations?: Map<st
   };
   const source = (from: number, to: number) => markdown.slice(from, to);
   const destination = (raw: string) => decodeMarkdownImageDestination(raw.startsWith('<') && raw.endsWith('>') ? raw.slice(1, -1) : raw);
-  commonmarkLanguage.parser.parse(markdown).iterate({
+  parseCommonmarkSource(markdown).iterate({
     enter(node) {
       if (node.name === 'LinkReference') {
         const label = node.node.getChild('LinkLabel');
         const url = node.node.getChild('URL');
         if (label && url) {
           const key = normalizeLabel(source(label.from + 1, label.to - 1));
-          if (!definitions.has(key)) definitions.set(key, destination(source(url.from, url.to)));
+          const value = destination(source(url.from, url.to));
+          if (!definitions.has(key)) definitions.set(key, value);
         }
         return false;
       }

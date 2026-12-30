@@ -1,5 +1,4 @@
-import { commonmarkLanguage } from '@codemirror/lang-markdown';
-import { markdownFenceClose } from './markdownImagePathNormalizer';
+import { markdownFenceClose, parseCommonmarkSource } from './markdownImagePathNormalizer';
 
 export interface HtmlTableBlock {
   index: number;
@@ -65,7 +64,7 @@ function findFencedCodeRanges(source: string): SourceRange[] {
 
 function findHtmlCommentRanges(source: string): SourceRange[] {
   const ranges: SourceRange[] = [];
-  commonmarkLanguage.parser.parse(source).iterate({
+  parseCommonmarkSource(source).iterate({
     enter(node) {
       if (node.name === 'Comment' || node.name === 'CommentBlock') {
         ranges.push({ start: node.from, end: node.to });
@@ -150,7 +149,7 @@ function mergeRanges(ranges: SourceRange[]): SourceRange[] {
 
 function findIgnoredRanges(source: string): SourceRange[] {
   const indentedCode: SourceRange[] = [];
-  commonmarkLanguage.parser.parse(source).iterate({
+  parseCommonmarkSource(source).iterate({
     enter(node) {
       if (node.name === 'CodeBlock') {
         indentedCode.push({ start: node.from, end: node.to });

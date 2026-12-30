@@ -12,7 +12,6 @@ import {
   type FileChild,
 } from 'docx';
 
-import { commonmarkLanguage } from '@codemirror/lang-markdown';
 import type { PresetConfig } from './types';
 import { getPreset, DEFAULT_PRESET_ID } from './config';
 import {
@@ -34,7 +33,7 @@ import {
 } from './chart-handler';
 import { findHtmlTableBlocks } from '../htmlTableBlockService';
 import { getWordPendingImage, PendingWordImageError, type WordPendingImages } from './pendingImage';
-import { decodeMarkdownImageDestination, markdownBlobImageReferences, markdownFenceClose, markdownFenceOpen, markdownImagesInText } from '../markdownImagePathNormalizer';
+import { parseCommonmarkSource, decodeMarkdownImageDestination, markdownBlobImageReferences, markdownFenceClose, markdownFenceOpen, markdownImagesInText } from '../markdownImagePathNormalizer';
 
 interface WordPendingExport {
   images?: WordPendingImages;
@@ -62,6 +61,64 @@ export async function markdownToDocx(
   return markdownToDocxInner(content, preset, options?.docPath, options?.pendingImages);
 }
 
+/** 在 HTMLBlock 内识别注释，不把属性值或原始文本元素里的字面标记当成注释。 */
+function htmlBlockComments(source: string, from: number, to: number, codeRanges: Array<{ from: number; to: number }>): Array<{ from: number; to: number }> {
+  const ranges: Array<{ from: number; to: number }> = [];
+  const rawText = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+  let cursor = from;
+  let rawTag: string | undefined;
+  while (cursor < to) {
+    if (rawTag) {
+      if (rawTag === 'plaintext') break;
+      const close = new RegExp(`</${rawTag}(?=[\\s/>])`, 'ig');
+      close.lastIndex = cursor;
+      const match = close.exec(source);
+      if (!match || match.index >= to) break;
+      cursor = match.index;
+      rawTag = undefined;
+    }
+    const start = source.indexOf('<', cursor);
+    if (start < 0 || start >= to) break;
+    if (source.startsWith('<!--', start)) {
+      // 注释可跨过 HTMLBlock 的空行边界；代码中的闭合标记是字面内容。
+      const endMatch = /^(?:<!-->|<!--->)|--!?>/g;
+      const remainder = source.slice(start);
+      let match: RegExpExecArray | null;
+      let end = source.length;
+      while ((match = endMatch.exec(remainder))) {
+        const position = start + match.index;
+        if (!codeRanges.some((range) => position >= range.from && position < range.to)) {
+          end = position + match[0].length;
+          break;
+        }
+      }
+      let part = start;
+      for (const range of codeRanges) {
+        if (range.to <= part || range.from >= end) continue;
+        if (range.from > part) ranges.push({ from: part, to: range.from });
+        part = Math.max(part, range.to);
+      }
+      if (part < end) ranges.push({ from: part, to: end });
+      cursor = end;
+      continue;
+    }
+    const tag = /^<\s*(\/?)([A-Za-z][A-Za-z0-9:-]*)/.exec(source.slice(start, to));
+    if (!tag) { cursor = start + 1; continue; }
+    let end = start + tag[0].length;
+    let quote = '';
+    for (; end < to; end++) {
+      const char = source[end];
+      if (quote) { if (char === quote) quote = ''; }
+      else if (char === '"' || char === "'") quote = char;
+      else if (char === '>') { end++; break; }
+    }
+    const name = tag[2].toLowerCase();
+    if (!tag[1] && rawText.has(name)) rawTag = name;
+    cursor = end;
+  }
+  return ranges;
+}
+
 async function markdownToDocxInner(
   content: string,
   preset?: PresetConfig,
@@ -73,11 +130,20 @@ async function markdownToDocxInner(
   // 源位置始终对应原文；仅遮盖语法树确认的注释，保持 CRLF 和字符偏移。
   const comments: Array<{ from: number; to: number }> = [];
   const codeLines = new Set<number>();
-  commonmarkLanguage.parser.parse(content).iterate({
+  const codeRanges: Array<{ from: number; to: number }> = [];
+  const htmlBlocks: Array<{ from: number; to: number }> = [];
+  parseCommonmarkSource(content).iterate({
     enter(node) {
       if (node.name === 'Comment' || node.name === 'CommentBlock') {
         comments.push({ from: node.from, to: node.to });
         return false;
+      }
+      if (node.name === 'HTMLBlock') {
+        htmlBlocks.push({ from: node.from, to: node.to });
+        return false;
+      }
+      if (node.name === 'FencedCode' || node.name === 'CodeBlock' || node.name === 'InlineCode') {
+        codeRanges.push({ from: node.from, to: node.to });
       }
       if (node.name === 'CodeBlock') {
         let start = content.lastIndexOf('\n', node.from - 1) + 1;
@@ -91,8 +157,10 @@ async function markdownToDocxInner(
       }
     },
   });
+  for (const block of htmlBlocks) comments.push(...htmlBlockComments(content, block.from, block.to, codeRanges));
+  comments.sort((a, b) => b.from - a.from);
   let processed = content;
-  for (const { from, to } of comments.reverse()) {
+  for (const { from, to } of comments) {
     processed = processed.slice(0, from) + processed.slice(from, to).replace(/[^\r\n]/g, ' ') + processed.slice(to);
   }
 
