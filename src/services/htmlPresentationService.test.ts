@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   FOLIA_PRESENTATION_BRIDGE_ID,
   FOLIA_PRESENTATION_MESSAGE_TYPE,
@@ -90,6 +90,44 @@ describe('htmlPresentationService', () => {
         './260815%20Agent%20+%20Skill：法律工作的AI变革_slides/slide_001.webp',
       ),
     ).toBe('/Users/demo/课程/260815 Agent + Skill：法律工作的AI变革_slides/slide_001.webp');
+  });
+
+  it('migrates legacy local image and video references in HTML presentation but does not gain legacy script access', async () => {
+    const calls: Array<[string, boolean | undefined]> = [];
+    const url = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
+    const input = `<img src="${url('/Users/demo/docs/photo.png')}"><img src="${url('/Users/demo/.ssh/private.png')}"><img src="${url('/Users/demo/docs/not-media.js')}"><video src="${url('/Users/demo/docs/clip.mp4')}"></video><script src="${url('/Users/demo/docs/old.js')}"></script>`;
+    const html = await createHtmlPresentationDocumentWithLocalResources(input, {
+      filePath: '/Users/demo/docs/deck.html',
+      readFile: async (path, mediaOnly) => {
+        calls.push([path, mediaOnly]);
+        return new Uint8Array([1, 2, 3]);
+      },
+    });
+    expect(calls).toEqual([['/Users/demo/docs/photo.png', true], ['/Users/demo/docs/clip.mp4', true]]);
+    expect(html).toContain('data:video/mp4;base64,AQID');
+    expect(html).toContain('data:image/png;base64,AQID');
+    expect(html).toContain(url('/Users/demo/docs/old.js'));
+  });
+
+  it('reports legacy media without a document path and performs no reads', async () => {
+    const readFile = vi.fn();
+    const onMediaFailure = vi.fn();
+    await createHtmlPresentationDocumentWithLocalResources('<video src="asset://localhost/%2Fcase%2Fclip.mp4"></video>', { readFile, onMediaFailure });
+    expect(onMediaFailure).toHaveBeenCalledWith('unavailable');
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it('reports oversize and unmigratable media without altering the source', async () => {
+    const input = '<video src="./big.mp4"></video><img src="asset://localhost/relative.png">';
+    const reasons: string[] = [];
+    const result = await createHtmlPresentationDocumentWithLocalResources(input, {
+      filePath: '/case/deck.html',
+      readFile: async () => { throw new Error('resource file exceeds the 20971520-byte limit'); },
+      onMediaFailure: (reason) => reasons.push(reason),
+    });
+    expect(reasons.sort()).toEqual(['oversize', 'unavailable']);
+    expect(result).toContain('src="./big.mp4"');
+    expect(input).toBe('<video src="./big.mp4"></video><img src="asset://localhost/relative.png">');
   });
 
   it('does not resolve external, data, anchor, or protocol-relative resource URLs', () => {

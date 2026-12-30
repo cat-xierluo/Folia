@@ -1,3 +1,4 @@
+import { preserveLegacyMediaReferences } from './sanitizeService';
 import DOMPurify from 'dompurify';
 
 const ALLOWED_TAGS = [
@@ -9,12 +10,13 @@ const ALLOWED_TAGS = [
   'ul', 'ol', 'li',
   'table', 'caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
   'main', 'article', 'section', 'div', 'span',
-  'a', 'img',
+  'a', 'img', 'video', 'audio', 'source',
   'details', 'summary',
 ];
 
 const ALLOWED_ATTR = [
-  'href', 'src', 'alt', 'title',
+  'href', 'src', 'alt', 'title', 'poster', 'controls', 'preload', 'type',
+  'data-folia-legacy-src', 'data-folia-legacy-poster',
   'colspan', 'rowspan', 'span', 'scope', 'headers',
   'align', 'valign', 'width', 'height',
   'class', 'id',
@@ -32,7 +34,7 @@ const SAFE_STYLE_VALUES: Record<string, RegExp> = {
 
 export function createHtmlReadingPreviewHtml(source: string): string {
   const bodyHtml = extractBodyHtml(source);
-  const sanitized = DOMPurify.sanitize(bodyHtml, {
+  const sanitized = DOMPurify.sanitize(preserveLegacyMediaReferences(bodyHtml), {
     ALLOWED_TAGS,
     ALLOWED_ATTR,
     ALLOW_DATA_ATTR: false,

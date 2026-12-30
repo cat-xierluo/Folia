@@ -1,3 +1,4 @@
+import { useLocalMediaWarning } from '../hooks/useLocalMediaWarning';
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { ClipboardCopy, FileOutput, X } from 'lucide-react';
 import { useSettings } from '../hooks/useSettings';
@@ -40,6 +41,7 @@ export function WechatPreviewPane({ source, fileName = 'document.md', onClose, f
   const t = (key: Parameters<typeof translate>[1]) => translate(settings.locale, key);
   const deferredSource = useDeferredValue(source);
   const renderRef = useRef<HTMLDivElement>(null);
+  const localMediaWarning = useLocalMediaWarning(renderRef, filePath);
   // ISS-190：代码块复制按钮。scrollRef 为事件委托 + scroll 跟随根；
   // codeCopyOverlayRef 是与 article-shell 同级的 overlay 层（按钮 append 入此，
   // 不进入 article-shell 的 dangerouslySetInnerHTML，避免被重渲染清掉）。
@@ -240,6 +242,7 @@ export function WechatPreviewPane({ source, fileName = 'document.md', onClose, f
 
   return (
     <aside className="wechat-preview-panel" aria-label={t('wechatPreviewAria')}>
+      {localMediaWarning && <div role="status">{localMediaWarning}</div>}
       <style>{createHtmlExportArticleStyles(htmlExportPreset)}</style>
       <div className="wechat-preview-header">
         <div className="wechat-preview-heading">

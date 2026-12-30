@@ -1,3 +1,4 @@
+import { useLocalMediaWarning } from '../hooks/useLocalMediaWarning';
 import { useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, FileOutput, X } from 'lucide-react';
 import { useSettings } from '../hooks/useSettings';
@@ -26,13 +27,13 @@ const CSS_PX_PER_CM = 96 / 2.54;
 // ISS-166：原 56 预留过多导致纸张缩放后两侧大留白；减到 16（匹配 .word-preview-scroll 左右 padding 8px×2），让纸张尽量占满面板宽度。
 const PREVIEW_HORIZONTAL_PADDING = 16;
 
-function useDebouncedValue(value: string, delay: number): string {
-  const [debounced, setDebounced] = useState(value);
+function useDebouncedValue(value: string, filePath: string | undefined, delay: number) {
+  const [debounced, setDebounced] = useState({ value, filePath });
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => setDebounced(value), delay);
+    const timeout = window.setTimeout(() => setDebounced({ value, filePath }), delay);
     return () => window.clearTimeout(timeout);
-  }, [delay, value]);
+  }, [delay, value, filePath]);
 
   return debounced;
 }
@@ -476,6 +477,7 @@ export function WordPaperPreviewPane({
   filePath,
 }: WordPaperPreviewPaneProps) {
   const measureRef = useRef<HTMLDivElement>(null);
+  const localMediaWarning = useLocalMediaWarning(measureRef, filePath);
   const pagesRef = useRef<HTMLDivElement>(null);
   const presetPickerRef = useRef<HTMLDivElement>(null);
   const presetListboxRef = useRef<HTMLDivElement>(null);
@@ -485,8 +487,9 @@ export function WordPaperPreviewPane({
   const [isPresetPickerOpen, setIsPresetPickerOpen] = useState(false);
   const [activePresetId, setActivePresetId] = useState<PresetId>(settings.exportPresetId);
   const [diagnostics, setDiagnostics] = useState<RenderDiagnostic[]>([]);
-  const debouncedSource = useDebouncedValue(source, 260);
-  const deferredSource = useDeferredValue(debouncedSource);
+  const debounced = useDebouncedValue(source, filePath, 260);
+  const deferred = useDeferredValue(debounced);
+  const deferredSource = deferred.filePath === filePath ? deferred.value : source;
 
   /* ISS-150: auto-collapse the Word preview panel when the viewport is too
      narrow to host both the 480px main editor and the 360px right panel
@@ -590,7 +593,7 @@ export function WordPaperPreviewPane({
     pagesEl.replaceChildren();
     makePage(pagesEl, 1, buildPageNumberText ? { pageNumberText: buildPageNumberText(1), pageNumberPosition: pageNumberConfig.position } : undefined);
 
-    void createWordPreviewArtifact(deferredSource).then((artifact) => {
+    void createWordPreviewArtifact(deferredSource).then(async (artifact) => {
       if (cancelled || !measureRef.current || !pagesRef.current) return;
 
       // 过滤掉 aborted（用户主动取消）与 generation-superseded
@@ -600,7 +603,8 @@ export function WordPaperPreviewPane({
       );
 
       measureRef.current.innerHTML = artifact.html;
-      void resolveLocalImages(measureRef.current, filePath);
+      await resolveLocalImages(measureRef.current, filePath);
+      if (cancelled || !measureRef.current || !pagesRef.current) return;
       applyWordPreviewPresetPostprocess(measureRef.current, preset);
       setDiagnostics(visibleDiagnostics);
       window.requestAnimationFrame(() => {
@@ -679,6 +683,7 @@ export function WordPaperPreviewPane({
 
   return (
     <aside className="word-preview-panel" aria-label={t('wordPreviewAria')}>
+      {localMediaWarning && <div role="status">{localMediaWarning}</div>}
       <div className="word-preview-header">
         <div className="word-preview-preset-picker" ref={presetPickerRef}>
           <button

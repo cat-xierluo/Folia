@@ -40,6 +40,8 @@ All notable changes of this project will be documented in this file.
 
 - 加强文档、本地图片及演示资源的实际文件校验，兼容合法链接及跨平台路径，并拒绝不符合原有路径或文件类型约束的访问。
 
+- 旧版内部 asset 图片与小音视频改走受限资源读取，不再默认向 WebView 开放整个用户目录；超限或无法迁移的资源会提示，原文保留。实际桌面 WebView 兼容性仍待验收。
+
 ## [0.8.9] - 2026-12-16
 
 ### Changed

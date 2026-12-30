@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPreset } from '../services/word/config';
 import type { PresetConfig } from '../services/word/types';
 import { createWordPreviewArtifact } from '../services/wordPreviewArtifactService';
+import { resolveLocalImages } from '../services/localImageResolver';
 import { applyWordPreviewPresetPostprocess, formatPageNumberText, paginateRenderedContent, WordPaperPreviewPane } from './WordPaperPreviewPane';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -16,6 +17,8 @@ vi.mock('../services/wordPreviewArtifactService', () => ({
     diagnostics: [],
   }),
 }));
+
+vi.mock('../services/localImageResolver', () => ({ resolveLocalImages: vi.fn().mockResolvedValue(undefined) }));
 
 vi.mock('vditor', () => ({
   default: {
@@ -315,6 +318,7 @@ describe('WordPaperPreviewPane', () => {
     host.remove();
     vi.restoreAllMocks();
     vi.clearAllMocks();
+    vi.mocked(resolveLocalImages).mockReset().mockResolvedValue(undefined);
   });
 
   it('renders the paper preview from fast Markdown HTML', async () => {
@@ -336,6 +340,30 @@ describe('WordPaperPreviewPane', () => {
     expect(createWordPreviewArtifact).toHaveBeenCalledWith('# Markdown 标题');
     expect(pages.textContent).toContain('快速 Word 标题');
     expect(pages.textContent).toContain('快速 Word 正文');
+  });
+
+  it('waits for delayed media and ignores a previous document after switching', async () => {
+    let finishOld!: () => void;
+    let finishNew!: () => void;
+    vi.mocked(createWordPreviewArtifact).mockImplementation(async (source) => ({
+      source: 'markdown-html', html: `<p>${source}<video src="./clip.mp4"></video></p>`, diagnostics: [],
+    }));
+    vi.mocked(resolveLocalImages).mockImplementation((container, path) => new Promise<void>((resolve) => {
+      const finish = () => { container.querySelector('video')?.setAttribute('src', `data:video/mp4;base64,${path === '/new.md' ? 'TkVX' : 'T0xE'}`); resolve(); };
+      if (path === '/old.md') finishOld = finish;
+      else finishNew = finish;
+    }));
+    const props = { previewWidth: 460, canExport: true, onExportWord: () => undefined, onClose: () => undefined };
+    await act(async () => { root.render(React.createElement(WordPaperPreviewPane, { ...props, source: '旧文档', filePath: '/old.md' })); await flushTimers(30); });
+    expect(finishOld).toBeTypeOf('function');
+    expect(host.querySelector('.word-preview-pages video')).toBeNull();
+    await act(async () => { root.render(React.createElement(WordPaperPreviewPane, { ...props, source: '新文档', filePath: '/new.md' })); await flushTimers(30); });
+    expect(finishNew).toBeTypeOf('function');
+    await act(async () => { finishOld(); await flushTimers(30); });
+    expect(host.querySelector('.word-preview-pages video')).toBeNull();
+    await act(async () => { finishNew(); await flushTimers(30); await flushTimers(30); });
+    expect(host.querySelector('.word-preview-pages video')?.getAttribute('src')).toBe('data:video/mp4;base64,TkVX');
+    expect(host.querySelector('.word-preview-pages')?.textContent).toContain('新文档');
   });
 
   it('does not regenerate the preview HTML when only preview width changes', async () => {

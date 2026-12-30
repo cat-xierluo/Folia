@@ -535,7 +535,9 @@
 
 **背景**：`convertFileSrc()` 生成的 asset URL 被三重拦截：① `src-tauri/Cargo.toml` 的 `tauri` crate 未启用 `protocol-asset` feature（Rust 端不编译 asset protocol handler）；② `tauri.conf.json` 无 `assetProtocol.enable/scope`（默认 scope 空，拒绝所有路径）；③ CSP `img-src 'self' data: file:` 不含 `asset:` / `http://asset.localhost`。`localImageResolver` / `resolveLocalResourcePath` 代码本身正确，此前纯粹是 Tauri 配置缺失。
 
-**决策/结论**：补齐三处配置——`protocol-asset` feature + `assetProtocol: { enable: true, scope: { allow: ["$HOME/**/*"], requireLiteralLeadingDot: false } }` + CSP `img-src`/`media-src` 加 `asset: http://asset.localhost`。
+**后续安全候选（2026-12-29，草稿）**：DEC-143 已替换直接 asset 读取。候选撤销广域 HOME scope 及原生 protocol-asset feature，仅将已知旧内部媒体 URL 映射为现有受限读取路径；不恢复旧非媒体链接，也不保留无限大小及 range 读取能力。需通过原生 WebView 验收并决定旧大媒体兼容策略方可合并。
+
+**决策/结论（历史）**：补齐三处配置——`protocol-asset` feature + `assetProtocol: { enable: true, scope: { allow: ["$HOME/**/*"], requireLiteralLeadingDot: false } }` + CSP `img-src`/`media-src` 加 `asset: http://asset.localhost`。
 
 **验证**：同目录、跨目录、含中文/空格/emoji 目录名、`%20` URL 编码的相对路径图片均正常加载。
 

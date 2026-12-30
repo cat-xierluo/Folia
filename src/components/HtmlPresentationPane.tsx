@@ -29,35 +29,42 @@ export function HtmlPresentationPane({ source, filePath, onBack }: HtmlPresentat
   const settings = useSettings();
   const t = (key: Parameters<typeof translate>[1]) => translate(settings.locale, key);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [mediaWarning, setMediaWarning] = useState<{ key: string; warning: string } | null>(null);
   const srcDoc = useMemo(
     () => buildHtmlPresentationSrcDoc(source, filePath),
     // refreshToken 是刻意的刷新信号：即便 source/filePath 不变，刷新时也要重建 srcDoc。
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [filePath, source, refreshToken],
   );
-  const shouldInlineLocalResources = Boolean(filePath && '__TAURI_INTERNALS__' in window);
+  const shouldInlineLocalResources = !filePath || '__TAURI_INTERNALS__' in window;
   const srcDocKey = `${filePath ?? ''}\u0000${source}\u0000${refreshToken}`;
   const [inlinedSrcDoc, setInlinedSrcDoc] = useState<{ key: string; doc: string } | null>(null);
-  const effectiveSrcDoc = shouldInlineLocalResources && inlinedSrcDoc?.key !== srcDocKey
-    ? EMPTY_PRESENTATION_DOCUMENT
-    : inlinedSrcDoc?.doc ?? srcDoc;
+  const effectiveSrcDoc = shouldInlineLocalResources
+    ? (inlinedSrcDoc?.key === srcDocKey ? inlinedSrcDoc.doc : EMPTY_PRESENTATION_DOCUMENT)
+    : srcDoc;
 
   useEffect(() => {
-    if (!filePath || !shouldInlineLocalResources) return;
+    if (!shouldInlineLocalResources) return;
 
     let cancelled = false;
     // ISS-201：资源读取走受控 Rust 命令（媒体扩展名白名单 + denied-root 黑
     // 名单 + canonicalize 防逃逸），不再依赖 fs 插件宽泛 allow-*。
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) => async (path: string) => {
-        const data = await invoke<ArrayBuffer | Uint8Array | number[]>('read_presentation_resource', { path });
+    const reader = filePath ? import('@tauri-apps/api/core')
+      .then(({ invoke }) => async (path: string, mediaOnly?: boolean) => {
+        const args = mediaOnly ? { path, mediaOnly: true } : { path };
+        const data = await invoke<ArrayBuffer | Uint8Array | number[]>('read_presentation_resource', args);
         if (data instanceof Uint8Array) return data;
         if (data instanceof ArrayBuffer) return new Uint8Array(data);
         return new Uint8Array(data);
-      })
-      .then((readFile) => createHtmlPresentationDocumentWithLocalResources(source, {
+      }) : Promise.resolve(async () => { throw new Error('missing document path'); });
+    void reader.then((readFile) => createHtmlPresentationDocumentWithLocalResources(source, {
         filePath,
         readFile,
+        onMediaFailure: (reason) => {
+          if (!cancelled) setMediaWarning((previous) => ({ key: srcDocKey, warning: reason === 'oversize' || (previous?.key === srcDocKey && previous.warning.includes('20 MiB'))
+            ? '部分本地媒体无法加载或迁移，可能超过 20 MiB；请检查文件大小、位置、格式和访问权限。'
+            : '部分本地媒体无法加载或迁移；请检查文件位置、格式和访问权限。' }));
+        },
       }))
       .then((doc) => {
         if (!cancelled) setInlinedSrcDoc({ key: srcDocKey, doc });
@@ -174,6 +181,7 @@ export function HtmlPresentationPane({ source, filePath, onBack }: HtmlPresentat
           </button>
         </div>
       </div>
+      {mediaWarning?.key === srcDocKey && <div role="status">{mediaWarning.warning}</div>}
       <iframe
         key={`html-presentation-frame-${refreshToken}`}
         ref={iframeRef}

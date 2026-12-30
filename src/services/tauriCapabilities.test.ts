@@ -50,14 +50,18 @@ describe('Tauri capabilities', () => {
     // echarts 图表渲染。Vditor 主库/KaTeX/Mermaid 仍为零 eval。摘除需先
     // 替换 echarts 的 xlsx 解析或锁定其内联序列化路径,另行立卡。
     expect(csp).toContain("script-src 'self' 'unsafe-eval' 'unsafe-inline'");
-    // DEC-096: img-src must include asset: / http://asset.localhost so that
-    // convertFileSrc() URLs for local images can load in the WebView.
-    expect(csp).toContain("img-src 'self' asset: http://asset.localhost");
+    // DEC-143 replaced convertFileSrc with the bounded native media reader.
+    // The legacy protocol is retired after migrating known local media URLs.
+    expect(csp).not.toContain('asset:');
+    expect(csp).not.toContain('asset.localhost');
+    expect(csp).toMatch(/img-src [^;]*\bdata:/);
+    expect(csp).toMatch(/img-src [^;]*\bfile:/);
     // ISS-178: img-src / media-src must also include https: so external HTTPS
     // images (e.g. WebP hosted on Tencent COS / S3 / CDN) are not blocked by
     // CSP. connect-src / frame-src / font-src remain restrictive on purpose.
     expect(csp).toMatch(/img-src [^;]*\bhttps:/);
     expect(csp).toMatch(/media-src [^;]*\bhttps:/);
+    expect(csp).toMatch(/media-src [^;]*\bdata:/);
     // ISS-110: img-src / media-src 必须含独立的 http: token，让 HTTP 图片
     // （如 RSS 文章经 http:// 镜像图床代理）不被 CSP 拦截。
     // connect-src / script-src / frame-src / font-src 仍保持严格、不放 http。
@@ -65,6 +69,15 @@ describe('Tauri capabilities', () => {
     expect(csp).toMatch(/media-src [^;]*\bhttp: /);
     expect(csp).toContain("frame-src 'self' data: blob:");
     expect(csp).toContain("connect-src 'self'");
+  });
+
+  it('does not enable the broad asset protocol after migration to controlled local media commands', () => {
+    const config = JSON.parse(
+      readFileSync(join(process.cwd(), 'src-tauri/tauri.conf.json'), 'utf8'),
+    ) as { app?: { security?: { assetProtocol?: { enable?: boolean; scope?: unknown } } } };
+    const cargo = readFileSync(join(process.cwd(), 'src-tauri/Cargo.toml'), 'utf8');
+    expect(config.app?.security?.assetProtocol?.enable).not.toBe(true);
+    expect(cargo).not.toMatch(/"protocol-asset"/);
   });
 
   it('allows WKWebView to load external HTTP images via App Transport Security (ISS-110)', () => {

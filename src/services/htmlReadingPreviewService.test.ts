@@ -3,6 +3,17 @@ import { describe, expect, it } from 'vitest';
 import { createHtmlReadingPreviewHtml } from './htmlReadingPreviewService';
 
 describe('htmlReadingPreviewService', () => {
+  it('保留普通音视频并将旧地址交给受控解析，源码不变', () => {
+    const input = `<video controls src="asset://localhost/${encodeURIComponent('/case/clip.mp4')}"></video><audio controls src="./silence.wav"></audio>`;
+    const result = createHtmlReadingPreviewHtml(input);
+    expect(result).toContain('data-folia-legacy-src');
+    const root = document.createElement('div');
+    root.innerHTML = result;
+    expect(root.querySelector('video')?.getAttribute('data-folia-legacy-src')).toContain('asset%3A');
+    expect(root.querySelector('audio')?.getAttribute('src')).toBe('./silence.wav');
+    expect(input).toContain('asset://localhost/');
+  });
+
   it('unwraps full HTML documents and keeps safe reading styles', () => {
     const html = `
       <!doctype html>

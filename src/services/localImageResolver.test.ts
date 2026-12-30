@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 
 // ISS-206：本地媒体不再走 convertFileSrc → asset 协议（scope 仅 $HOME，
@@ -161,6 +162,72 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     expect(container.querySelector('img')?.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
   });
 
+  it('migrates direct legacy and relative video/audio through the bounded media reader', async () => {
+    vi.resetModules();
+    const calls: Array<{ command: string; path: string; mediaOnly: boolean }> = [];
+    vi.doMock('@tauri-apps/api/core', () => ({
+      invoke: vi.fn(async (command: string, { path, mediaOnly }: { path: string; mediaOnly: boolean }) => {
+        calls.push({ command, path, mediaOnly });
+        return readFileSync(`src/services/__fixtures__/media-241/${path.endsWith('.mp4') ? 'clip.mp4' : 'silence.wav'}`);
+      }),
+    }));
+    const { resolveLocalImages } = await import('./localImageResolver');
+    const input = `<video src="asset://localhost/${encodeURIComponent('/case/clip.mp4')}"></video><audio src="./tone.wav"></audio>`;
+    const container = document.createElement('div');
+    container.innerHTML = input;
+    await resolveLocalImages(container, '/case/note.md');
+    expect(calls).toEqual([
+      { command: 'read_presentation_resource', path: '/case/clip.mp4', mediaOnly: true },
+      { command: 'read_presentation_resource', path: '/case/tone.wav', mediaOnly: true },
+    ]);
+    expect(container.querySelector('video')?.getAttribute('src')).toBe(`data:video/mp4;base64,${readFileSync('src/services/__fixtures__/media-241/clip.mp4').toString('base64')}`);
+    expect(container.querySelector('audio')?.getAttribute('src')).toBe(`data:audio/wav;base64,${readFileSync('src/services/__fixtures__/media-241/silence.wav').toString('base64')}`);
+    expect(input).toContain('asset://localhost/');
+  });
+
+  it('resolves a legacy media reference after the real preview sanitizer', async () => {
+    vi.resetModules();
+    const videoBytes = readFileSync('src/services/__fixtures__/media-241/clip.mp4');
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => videoBytes) }));
+    const { resolveLocalImages } = await import('./localImageResolver');
+    const { sanitizeForVditor } = await import('./sanitizeService');
+    const input = `<video controls src="asset://localhost/${encodeURIComponent('/case/clip.mp4')}"></video>`;
+    const container = document.createElement('div');
+    container.innerHTML = sanitizeForVditor(input);
+    await resolveLocalImages(container, '/case/note.md');
+    expect(container.querySelector('video')?.getAttribute('src')).toBe(`data:video/mp4;base64,${videoBytes.toString('base64')}`);
+    expect(container.querySelector('video')?.hasAttribute('data-folia-legacy-src')).toBe(false);
+  });
+
+  it('migrates legacy desktop asset URLs through the controlled media command without double decoding', async () => {
+    const { resolveLocalImages: resolve } = await importFresh();
+    const posix = '/Users/demo/docs/图片%20.png';
+    const windows = 'C:\\Users\\demo\\docs\\photo.png';
+    const container = createContainerWithImages([
+      { src: `asset://localhost/${encodeURIComponent(posix)}` },
+      { src: `http://asset.localhost/${encodeURIComponent(windows)}` },
+      { src: `https://asset.localhost/${encodeURIComponent('/Users/demo/docs/banner.png')}` },
+    ]);
+    await resolve(container, '/case/note.md');
+    expect(invokedPaths).toEqual([posix, 'C:/Users/demo/docs/photo.png', '/Users/demo/docs/banner.png']);
+    expect([...container.querySelectorAll('img')].every((img) =>
+      img.getAttribute('src')?.startsWith('data:image/png;base64,'))).toBe(true);
+  });
+
+  it('does not treat relative, protected or lookalike asset URLs as controlled local media', async () => {
+    const { resolveLocalImages: resolve } = await importFresh();
+    const sources = [
+      'asset://localhost/relative.png',
+      `asset://localhost/${encodeURIComponent('/Users/demo/.ssh/private.png')}`,
+      `https://asset.localhost.example/${encodeURIComponent('/Users/demo/docs/photo.png')}`,
+      `http://asset.localhost:9999/${encodeURIComponent('/Users/demo/docs/photo.png')}`,
+    ];
+    const container = createContainerWithImages(sources.map((src) => ({ src })));
+    await resolve(container, '/case/note.md');
+    expect(invokedPaths).toEqual([]);
+    expect([...container.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toEqual(sources);
+  });
+
   it('skips data: URIs', async () => {
     const { resolveLocalImages: resolve } = await importFresh();
     const container = createContainerWithImages([{ src: 'data:image/png;base64,abc123' }]);
@@ -266,6 +333,38 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     expect(container.querySelector('img')?.getAttribute('src')).toBe('./huge.png');
   });
 
+
+  it('reports legacy asset localhost media without a document path', async () => {
+    const { resolveLocalImages: resolve, LOCAL_MEDIA_FAILURE_EVENT } = await importFresh();
+    const container = document.createElement('div');
+    container.innerHTML = '<video src="https://asset.localhost/%2Fcase%2Fclip.mp4"></video>';
+    const listener = vi.fn();
+    container.addEventListener(LOCAL_MEDIA_FAILURE_EVENT, listener);
+    await resolve(container, undefined);
+    expect(listener).toHaveBeenCalledOnce();
+    expect((listener.mock.calls[0][0] as CustomEvent<string>).detail).toBe('unavailable');
+    expect(invokedPaths).toEqual([]);
+  });
+
+  it('reports oversized, unavailable and unmigratable media without rewriting the source', async () => {
+    vi.resetModules();
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (_cmd: string, { path }: { path: string }) => {
+      if (path.endsWith('big.mp4')) throw new Error('resource file exceeds the 20971520-byte limit');
+      throw new Error('file missing');
+    }) }));
+    const { resolveLocalImages: resolve, LOCAL_MEDIA_FAILURE_EVENT } = await import('./localImageResolver');
+    const original = '<video src="./big.mp4"></video><audio src="./missing.wav"></audio><img src="asset://localhost/relative.png">';
+    const container = document.createElement('div');
+    container.innerHTML = original;
+    const events: string[] = [];
+    container.addEventListener(LOCAL_MEDIA_FAILURE_EVENT, (event) => events.push((event as CustomEvent<string>).detail));
+    await resolve(container, '/case/note.md');
+    expect(container.innerHTML).toBe(original);
+    expect(events).toEqual(['oversize']);
+    await resolve(container, '/case/note.md');
+    expect(events.filter((event) => event === 'oversize')).toHaveLength(2);
+  });
+
   it('short-circuits within the negative-cache TTL and retries after expiry', async () => {
     // 负缓存语义：命令失败 → 30s TTL 窗口内直接短路（编辑器高频 sanitize
     // 下一个 404 图不反复空 invoke）；TTL 过期 → 重新 invoke，给临时性
@@ -310,18 +409,18 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     }
   });
 
-  it('keeps original src for <source> with unsupported media extension (mp4 不在白名单)', async () => {
+  it('keeps original src for <source> with unsupported media extension', async () => {
     const { resolveLocalImages: resolve } = await importFresh();
     const container = document.createElement('div');
     const video = document.createElement('video');
     const source = document.createElement('source');
-    source.setAttribute('src', './clip.mp4');
+    source.setAttribute('src', './clip.xyz');
     video.appendChild(source);
     container.appendChild(video);
     await resolve(container, '/Users/demo/docs/note.md');
     // 命令被调用但白名单拒绝 → 保留原 src（与 Rust 端 Err 行为一致）。
-    expect(invokedPaths).toContain('/Users/demo/docs/clip.mp4');
-    expect(container.querySelector('source')?.getAttribute('src')).toBe('./clip.mp4');
+    expect(invokedPaths).toContain('/Users/demo/docs/clip.xyz');
+    expect(container.querySelector('source')?.getAttribute('src')).toBe('./clip.xyz');
   });
 
   it('resolves <video poster> relative paths', async () => {
@@ -445,6 +544,56 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
     expect(invokedPaths).toHaveLength(12);
     expect([...container.querySelectorAll('img')].every((img) =>
       img.getAttribute('src')?.startsWith('data:image/png;base64,'))).toBe(true);
+  });
+
+  it('shares four slots across mixed media, cancels obsolete consumers and reports oversize', async () => {
+    vi.resetModules();
+    const calls: Array<{ command: string; path: string; mediaOnly?: boolean }> = [];
+    const complete: Array<() => void> = [];
+    let active = 0;
+    let maximum = 0;
+    const audio = readFileSync('src/services/__fixtures__/media-241/silence.wav');
+    const video = readFileSync('src/services/__fixtures__/media-241/clip.mp4');
+    vi.doMock('@tauri-apps/api/core', () => ({
+      invoke: vi.fn(async (command: string, args: { path: string; mediaOnly?: boolean }) => {
+        calls.push({ command, ...args });
+        active++;
+        maximum = Math.max(maximum, active);
+        try {
+          if (args.path.includes('/block-')) await new Promise<void>((finish) => complete.push(finish));
+          if (args.path.endsWith('/big.mp4')) throw new Error('resource file too large: 20971521 bytes exceeds 20971520 byte limit');
+          if (command === 'read_media_as_data_url') return 'data:image/png;base64,ZmFrZQ==';
+          return args.path.endsWith('.wav') ? audio : video;
+        } finally { active--; }
+      }),
+    }));
+    const { resolveLocalImages, LOCAL_MEDIA_FAILURE_EVENT } = await import('./localImageResolver');
+    const old = document.createElement('div');
+    old.innerHTML = '<img src="./block-0.png"><img src="./block-1.png"><video src="./block-2.mp4"></video><audio src="./block-3.wav"></audio><video src="./obsolete.mp4"></video><audio src="./shared.wav"></audio>';
+    const live = document.createElement('div');
+    live.innerHTML = '<audio src="./shared.wav"></audio><video src="./big.mp4"></video>';
+    document.body.append(old, live);
+    const events: string[] = [];
+    live.addEventListener(LOCAL_MEDIA_FAILURE_EVENT, (event) => events.push((event as CustomEvent<string>).detail));
+    try {
+      const first = resolveLocalImages(old, '/case/doc.md');
+      const second = resolveLocalImages(live, '/case/doc.md');
+      expect(complete).toHaveLength(4);
+      old.remove();
+      complete.forEach((finish) => finish());
+      await Promise.all([first, second]);
+      expect(maximum).toBe(4);
+      expect(calls.some(({ path }) => path.endsWith('/obsolete.mp4'))).toBe(false);
+      expect(calls.filter(({ path }) => path.endsWith('/shared.wav'))).toEqual([
+        { command: 'read_presentation_resource', path: '/case/shared.wav', mediaOnly: true },
+      ]);
+      expect(live.querySelector('audio')?.getAttribute('src')).toBe(`data:audio/wav;base64,${audio.toString('base64')}`);
+      expect(live.querySelector('video')?.getAttribute('src')).toBe('./big.mp4');
+      expect(events).toEqual(['oversize']);
+      await resolveLocalImages(live, '/case/doc.md');
+      expect(events).toEqual(['oversize', 'oversize']);
+      expect(calls.filter(({ path }) => path.endsWith('/big.mp4'))).toHaveLength(1);
+    } finally { old.remove(); live.remove(); }
   });
 
   it('keeps previously resolved data-URL srcset intact on subsequent passes', async () => {
