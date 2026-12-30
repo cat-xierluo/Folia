@@ -1,0 +1,220 @@
+// @vitest-environment node
+import { JSDOM } from 'jsdom';
+import JSZip from 'jszip';
+import { beforeEach, expect, it, vi } from 'vitest';
+const mock = vi.hoisted(() => ({ invoke: vi.fn(), save: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: mock.invoke }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: mock.save }));
+vi.mock('@tauri-apps/plugin-fs', () => ({ readTextFile: vi.fn(), readFile: vi.fn(), writeTextFile: vi.fn() }));
+const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');
+Object.assign(dom.window, { __TAURI_INTERNALS__: {} });
+const globals = globalThis as unknown as Record<string, unknown>;
+globals.document = dom.window.document;
+globals.window = dom.window;
+globals.DOMParser = dom.window.DOMParser;
+globals.Node = dom.window.Node;
+globals.Element = dom.window.Element;
+
+import { ImageAssetStore } from '../imageAssetService';
+import { registerImageAsset } from '../mediaInsertionService';
+import { persistPendingImageAssets, replaceBlobUrlsWithRelativePaths } from '../imageAssetPersistenceService';
+import { exportToWord } from '../wordExportService';
+import { captureWordPendingImages, getWordPendingImage, pendingWordImageMessageKey } from './pendingImage';
+import { translate } from '../i18n';
+import { saveFile } from '../fileService';
+import type { OpenedFile } from '../../types/document';
+
+beforeEach(() => { mock.invoke.mockReset(); mock.save.mockReset(); });
+
+it('合成命名文档插入内存PNG，保存前后实际 Word 都嵌入准确字节，导出本身不落盘原件', async () => {
+  const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64'));
+  const docPath = '/synthetic/sample.md';
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: png, mime: 'image/png', desiredName: 'sample.png' }, { docPath });
+  expect(inserted.markdown).toContain('blob:');
+  const file: OpenedFile = { path: docPath, name: 'sample.md', content: '插图案例\n\n' + inserted.markdown, lastSavedContent: '插图案例', dirty: true, fileType: 'markdown', diskBaseline: 'utf8' };
+  // 只模拟明确传给原生文件层的合成路径/读写；实际 DOCX 构建、资源注册及保存实现均使用项目源码。
+  const assets = new Map<string, number[]>();
+  const readPaths: string[] = [];
+  const exports: ArrayBuffer[] = [];
+  const writes: string[] = [];
+  mock.save.mockResolvedValue('/synthetic/export.docx');
+  mock.invoke.mockImplementation(async (cmd: string, args: Record<string, unknown> | ArrayBuffer) => {
+    if (cmd === 'write_binary_export') { exports.push(args as ArrayBuffer); return; }
+    const record = args as Record<string, unknown>;
+    if (cmd === 'write_managed_asset') {
+      writes.push(cmd); assets.set('/synthetic/' + record.assetRelativePath, record.bytes as number[]);
+      return 'sample.png';
+    }
+    if (cmd === 'write_opened_document') { writes.push(cmd); return; }
+    if (cmd === 'read_presentation_resource') {
+      const path = String(record.path); readPaths.push(path);
+      const bytes = assets.get(path);
+      if (!bytes) throw new Error('合成图片尚未落盘');
+      return Uint8Array.from(bytes).buffer;
+    }
+    throw new Error('unexpected IPC: ' + cmd);
+  });
+  try {
+    await exportToWord(file.content, file.name, undefined, file.path, captureWordPendingImages(store, file.content));
+    const pre = await JSZip.loadAsync(exports[0]);
+    const preText = await pre.file('word/document.xml')!.async('string');
+    expect(preText).toContain('插图案例');
+    expect(preText).not.toContain('[图片:');
+    expect(preText).not.toContain('待落盘');
+    const preMedia = pre.file(/^word\/media\/.+\.png$/);
+    expect(preMedia).toHaveLength(1);
+    expect(await preMedia[0].async('uint8array')).toEqual(png);
+    expect(readPaths).toEqual([]);
+    expect(file.dirty).toBe(true);
+    expect(file.content).toContain('blob:');
+    expect(store.get(inserted.asset.hash)?.savedNames).toBeUndefined();
+    expect(writes).toEqual([]);
+    const saved = await saveFile(file, async (path, source) => {
+      const result = await persistPendingImageAssets(store, path, source);
+      expect(result.failures).toEqual([]);
+      return replaceBlobUrlsWithRelativePaths(source, result.replacements);
+    });
+    expect(saved.content).toContain('./sample.assets/sample.png');
+    expect(saved.dirty).toBe(false);
+    expect(writes).toEqual(['write_managed_asset', 'write_opened_document']);
+    await exportToWord(saved.content, saved.name, undefined, saved.path, captureWordPendingImages(store, saved.content));
+    const post = await JSZip.loadAsync(exports[1]);
+    expect(await post.file('word/document.xml')!.async('string')).not.toContain('[图片:');
+    const media = post.file(/^word\/media\/.+\.png$/);
+    expect(media).toHaveLength(1);
+    expect(await media[0].async('uint8array')).toEqual(png);
+    expect(readPaths).toEqual(['/synthetic/sample.assets/sample.png']);
+  } finally { store.clear(); }
+});
+
+const syntheticPng = (base64: string) => Uint8Array.from(Buffer.from(base64, 'base64'));
+const red = syntheticPng('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC');
+const green = syntheticPng('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC');
+const blue = syntheticPng('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC');
+const yellow = syntheticPng('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4/58BAAT/Af9dfQKHAAAAAElFTkSuQmCC');
+
+it('同窗口同时导出两文档，混合已落盘和内存图片，各自的精确PNG与相对目录隔离', async () => {
+  const store = new ImageAssetStore();
+  const aPath = '/synthetic/a/a.md', bPath = '/synthetic/b/b.md';
+  const a = await registerImageAsset(store, { bytes: red, mime: 'image/png', desiredName: 'same.png' }, { docPath: aPath });
+  const b = await registerImageAsset(store, { bytes: blue, mime: 'image/png', desiredName: 'same.png' }, { docPath: bPath });
+  const aText = '文档 A\n\n![原图](./saved.png)\n\n' + a.markdown;
+  const bText = '文档 B\n\n![原图](./saved.png)\n\n' + b.markdown;
+  const aImages = captureWordPendingImages(store, aText);
+  const bImages = captureWordPendingImages(store, bText);
+  expect([...aImages.keys()]).toEqual([a.asset.objectUrl]);
+  expect([...bImages.keys()]).toEqual([b.asset.objectUrl]);
+  let releaseA!: () => void;
+  let signalA!: () => void;
+  const aRead = new Promise<void>((resolve) => { signalA = resolve; });
+  const aRelease = new Promise<void>((resolve) => { releaseA = resolve; });
+  const reads: string[] = [];
+  const exports = new Map<string, ArrayBuffer>();
+  mock.save.mockImplementation(async ({ defaultPath }: { defaultPath: string }) => '/synthetic/' + defaultPath);
+  mock.invoke.mockImplementation(async (cmd: string, args: Record<string, unknown> | ArrayBuffer, options?: { headers: Record<string, string> }) => {
+    if (cmd === 'write_binary_export') {
+      exports.set(decodeURIComponent(options!.headers['x-folia-export-path']), args as ArrayBuffer);
+      return;
+    }
+    if (cmd !== 'read_presentation_resource') throw new Error('导出意外写入原件或资源');
+    const path = String((args as Record<string, unknown>).path);
+    reads.push(path);
+    if (path === '/synthetic/a/saved.png') { signalA(); await aRelease; return green.buffer; }
+    if (path === '/synthetic/b/saved.png') return yellow.buffer;
+    throw new Error('未定义的合成图片路径');
+  });
+  try {
+    const exportA = exportToWord(aText, 'a.md', undefined, aPath, aImages);
+    await aRead;
+    try {
+      await exportToWord(bText, 'b.md', undefined, bPath, bImages);
+    } finally { releaseA(); }
+    await exportA;
+    expect(reads).toEqual(['/synthetic/a/saved.png', '/synthetic/b/saved.png']);
+    for (const [name, expected] of [['a', [red, green]], ['b', [blue, yellow]]] as const) {
+      const zip = await JSZip.loadAsync(exports.get(`/synthetic/${name}.docx`)!);
+      const media = await Promise.all(zip.file(/^word\/media\/.+\.png$/).map(async (part) => Buffer.from(await part.async('uint8array')).toString('base64')));
+      expect(media.sort()).toEqual(expected.map((png) => Buffer.from(png).toString('base64')).sort());
+      const xml = await zip.file('word/document.xml')!.async('string');
+      expect(xml).toContain('文档 ' + name.toUpperCase());
+      expect(xml).not.toContain('待落盘');
+      expect(xml).not.toContain('[图片:');
+    }
+    expect(store.get(a.asset.hash)?.savedNames).toBeUndefined();
+    expect(store.get(b.asset.hash)?.savedNames).toBeUndefined();
+  } finally { store.clear(); }
+});
+
+it('恢复后失效的临时图片明确报错且不弹出保存框、不写文件', async () => {
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: red, desiredName: 'a.png', mime: 'image/png' });
+  store.clear();
+  await expect(exportToWord(inserted.markdown, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, inserted.markdown))).rejects.toMatchObject({ problem: 'missing' });
+  expect(translate('zh-CN', pendingWordImageMessageKey('missing'))).toContain('临时图片已失效');
+  expect(mock.save).not.toHaveBeenCalled();
+  expect(mock.invoke).not.toHaveBeenCalled();
+});
+
+it('不支持的临时图片位置明确报错；代码示例中的图片语法不误报', async () => {
+  const store = new ImageAssetStore();
+  const inserted = await registerImageAsset(store, { bytes: red, desiredName: 'a.png', mime: 'image/png' });
+  const text = '正文内联 ' + inserted.markdown.replace('（待落盘）', '');
+  try {
+    await expect(exportToWord(text, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, text))).rejects.toMatchObject({ problem: 'unsupportedPlacement' });
+    expect(translate('zh-CN', pendingWordImageMessageKey('unsupportedPlacement'))).toContain('独立段落');
+    expect(mock.save).not.toHaveBeenCalled();
+    expect(mock.invoke).not.toHaveBeenCalled();
+    mock.save.mockResolvedValue('/synthetic/a.docx');
+    mock.invoke.mockResolvedValue(undefined);
+    const code = '```markdown\n' + inserted.markdown + '\n```';
+    await exportToWord(code, 'a.md', undefined, '/synthetic/a.md', captureWordPendingImages(store, code));
+    expect(mock.invoke).toHaveBeenCalledTimes(1);
+    expect(mock.invoke.mock.calls[0][0]).toBe('write_binary_export');
+  } finally { store.clear(); }
+});
+
+it('内存图片遵守现有格式与单图大小上限，不将不支持的格式当PNG', () => {
+  const key = 'blob:synthetic';
+  expect(() => getWordPendingImage(key, new Map([[key, { bytes: red, mime: 'image/webp' }]]))).toThrow('unsupported');
+  expect(() => getWordPendingImage(key, new Map([[key, { bytes: new Uint8Array(20 * 1024 * 1024 + 1), mime: 'image/png' }]]))).toThrow('tooLarge');
+  expect(() => getWordPendingImage(key, new Map([[key, { bytes: new Uint8Array(), mime: 'image/png' }]]))).toThrow('invalid');
+});
+
+it('已落盘资源读取失败保留原有 Word 文本占位契约，不扩大错误处理范围', async () => {
+  mock.save.mockResolvedValue('/synthetic/a.docx');
+  let output: ArrayBuffer | undefined;
+  mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => {
+    if (cmd === 'read_presentation_resource') throw new Error('合成磁盘图片不存在');
+    if (cmd === 'write_binary_export') { output = args; return; }
+    throw new Error('unexpected IPC: ' + cmd);
+  });
+  await exportToWord('![磁盘原图](./missing.png)', 'a.md', undefined, '/synthetic/a.md');
+  const zip = await JSZip.loadAsync(output!);
+  expect(await zip.file('word/document.xml')!.async('string')).toContain('[图片: 磁盘原图]');
+  expect(zip.file(/^word\/media\/.+\.png$/)).toHaveLength(0);
+});
+
+// 三张独立生成的 1×1 普通位图，核对 ImageRun 原始格式和原始字节不被改标。
+it.each([
+  ['jpeg', 'jpg', '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAA//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AIiAYT//2Q=='],
+  ['gif', 'gif', 'R0lGODdhAQABAIEAAAoUHgAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw=='],
+  ['bmp', 'bmp', 'Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAADEDgAAxA4AAAAAAAAAAAAAHhQKAA=='],
+])('临时 %s 图片保留 Word media 类型和字节', async (mimeSub, ext, fixture) => {
+  const bytes = syntheticPng(fixture);
+  const store = new ImageAssetStore();
+  try {
+    const asset = await registerImageAsset(store, { bytes, desiredName: `sample.${ext}`, mime: `image/${mimeSub}` });
+    mock.save.mockResolvedValue('/synthetic/export.docx');
+    let output: ArrayBuffer | undefined;
+    mock.invoke.mockImplementation(async (cmd: string, args: ArrayBuffer) => {
+      if (cmd !== 'write_binary_export') throw new Error('内存图片不应触发原件/资源读写');
+      output = args;
+    });
+    await exportToWord(asset.markdown, 'sample.md', undefined, '/synthetic/sample.md', captureWordPendingImages(store, asset.markdown));
+    const zip = await JSZip.loadAsync(output!);
+    const media = zip.file(new RegExp(`^word/media/.+\\.${ext}$`));
+    expect(media).toHaveLength(1);
+    expect(await media[0].async('uint8array')).toEqual(bytes);
+  } finally { store.clear(); }
+});
