@@ -2,6 +2,7 @@ import { lazy, Suspense, useState, type ComponentType, type ReactNode } from 're
 import { PaneReloadRequired } from './paneReload';
 
 type ManifestChunk = { file: string; isEntry?: boolean; isDynamicEntry?: boolean; imports?: string[]; css?: string[] };
+type Manifest = Record<string, ManifestChunk>;
 
 // 沿构建清单收集入口所需的全部静态脚本和样式，只读取本应用的清单键。
 function collectAssets(manifest: Record<string, ManifestChunk>, entry: string) {
@@ -52,11 +53,18 @@ async function retryPane(name: string, attempt: number) {
   const source = `src/components/${name}.tsx`;
   let path = source;
   if (import.meta.env.PROD) {
-    const response = await fetch('./build-manifest.json');
-    const manifest: Record<string, ManifestChunk> = await response.json();
+    // 清单缺失或条目不符时，重试本身无法继续，只能提示重新载入。
+    let manifest: Manifest;
+    try {
+      const response = await fetch('./build-manifest.json');
+      if (!response.ok) throw new Error('Manifest unavailable');
+      manifest = (await response.json()) as Manifest;
+    } catch {
+      throw new PaneReloadRequired();
+    }
     const chunk = manifest[source];
     if (!chunk?.isDynamicEntry || typeof chunk.file !== 'string' || !new RegExp(`^assets/${name}-[\\w-]+\\.js$`).test(chunk.file)) {
-      throw new Error('Missing pane entry');
+      throw new PaneReloadRequired();
     }
     const assets = collectAssets(manifest, source);
     for (const file of assets.styles) await loadStyle(file, attempt);

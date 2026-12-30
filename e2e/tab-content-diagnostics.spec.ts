@@ -27,7 +27,6 @@ test('#179: cold editor initialization and rapid tab switches keep synthetic Mar
   }
   // 生产包没有可单独导入的 dirtySuppression.ts。切换本身应保持干净，
   // 而用户随即输入的内容应生效，无需先等待程序性写入的抑制窗口结束。
-  await expect(page.locator('.tabbar-tab [data-dirty]')).toHaveCount(0);
   await editor.click();
   await page.keyboard.press('ControlOrMeta+End');
   await page.keyboard.type(' Typed in B.');
@@ -39,6 +38,9 @@ test('#179: cold editor initialization and rapid tab switches keep synthetic Mar
     const state = JSON.parse(localStorage.getItem('folia.session.v1') ?? '{}');
     return state.tabs?.find((tab: { id: string }) => tab.id === 'B')?.file.content ?? '';
   })).toContain('Typed in B.');
+  // 延迟的程序性写入若串到其他标签，会在正文落定后把它标脏。
+  await expect(page.locator('.tabbar-tab').first().locator('[data-dirty]')).toHaveCount(0);
+  await expect(page.locator('.tabbar-tab [data-dirty]')).toHaveCount(1);
   await page.locator('.tabbar-tab').first().click();
   await expect(editor).toContainText('Only document A.');
   await expect(editor).not.toContainText('Typed in B.');

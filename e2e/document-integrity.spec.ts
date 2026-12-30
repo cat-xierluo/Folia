@@ -452,7 +452,9 @@ test('面板隔离：表格原貌加载失败可用 Esc 退出，恢复后仍能
 async function hasProductionManifest(page: Page) {
   const response = await page.request.get('./build-manifest.json');
   // 开发服务器会把未知路径回退到 index.html，须按内容类型判断。
-  return response.ok() && (response.headers()['content-type'] ?? '').includes('json');
+  if (!response.ok()) return false;
+  // 开发服务器会把未知路径回退到 index.html，按能否解析为 JSON 判断。
+  return response.json().then((value: unknown) => !!value && typeof value === 'object', () => false);
 }
 
 test('恢复生产分包：源码静态依赖失败时提示重新载入，载入后保留草稿', async ({ page }) => {
@@ -493,6 +495,24 @@ test('恢复生产分包：DOCX 样式再次加载后才显示预览', async ({ 
   await expect(body).toContainText('待恢复排版');
   await expect(body).toHaveCSS('padding-left', '40px');
   expect(attempts).toBeGreaterThan(count);
+});
+
+test('恢复生产分包：重试时读不到构建清单也提供重新载入', async ({ page }) => {
+  test.skip(!(await hasProductionManifest(page)), '仅生产构建适用');
+  let manifestMissing = true;
+  await page.route('**/build-manifest.json', (route) => manifestMissing ? route.fulfill({ status: 404, body: '' }) : route.continue());
+  const source = await blockPane(page, 'EditorPane');
+  await openDocument(page, '清单缺失时保留');
+  const alert = page.locator('.pane-error');
+  await expect(alert).toBeVisible();
+  source.recover();
+  await alert.getByRole('button', { name: '重试' }).click();
+  await expect(alert.getByRole('button', { name: '重新载入窗口' })).toBeVisible();
+  await expect(page.locator('.pane-error')).toHaveCount(1);
+  manifestMissing = false;
+  await alert.getByRole('button', { name: '重试' }).click();
+  await expect(page.locator('.cm-content')).toHaveText('清单缺失时保留');
+  await expect(page.locator('[data-dirty]')).toHaveCount(0);
 });
 
 test('超过单标签阈值的未命名草稿在重新载入后保留正文与未保存状态', async ({ page }) => {
