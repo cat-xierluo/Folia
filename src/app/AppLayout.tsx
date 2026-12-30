@@ -40,6 +40,7 @@ import { isSuspiciousEmptyReload } from '../services/reloadGuard';
 import type { HtmlTableBlock } from '../services/htmlTableBlockService';
 import { ImageAssetStoreProvider } from '../context/ImageAssetStoreProvider';
 import { ImageAssetStore } from '../services/imageAssetService';
+import { captureWordPendingImages, PendingWordImageError, pendingWordImageMessageKey } from '../services/word/pendingImage';
 import { hasPendingManagedImage } from '../services/markdownImagePathNormalizer';
 import {
   persistPendingImageAssets,
@@ -646,7 +647,9 @@ export function AppLayout() {
         import('../services/settingsService'),
       ]);
       const locale = getSettings().locale;
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = action === 'export' && error instanceof PendingWordImageError
+        ? translate(locale, pendingWordImageMessageKey(error.problem)) + (error.lines.length ? ` (L${error.lines.join(', L')})` : '')
+        : error instanceof Error ? error.message : String(error);
       const prefix = action === 'open' ? 'ioErrorOpenPrefix' : action === 'export' ? 'ioErrorExportPrefix' : 'ioErrorSavePrefix';
       await message(translate(locale, prefix) + detail, {
         title: translate(locale, 'ioErrorTitle'),
@@ -802,16 +805,17 @@ export function AppLayout() {
     const target = sessionTabsRef.current.find((tab) => tab.id === activeTabId);
     if (!target?.file.path || target.file.fileType === 'docx' || needsFileRead(target)) return;
     const snapshot = target.file;
+    const pendingImages = captureWordPendingImages(imageAssetStore, snapshot.content);
     try {
       const { exportToWord } = await import('../services/wordExportService');
-      await exportToWord(snapshot.content, snapshot.name, getExportPresetConfig(), snapshot.path);
+      await exportToWord(snapshot.content, snapshot.name, getExportPresetConfig(), snapshot.path, pendingImages);
     } catch (e) {
       // ISS-201 review MAJOR-3:导出失败(非 .docx 扩展名/磁盘满/权限)不再
       // 静默吞掉,与保存链同语义弹原生提示。
       console.error('Export failed:', e);
       await notifyIoError('export', e);
     }
-  }, [activeTabId, notifyIoError]);
+  }, [activeTabId, notifyIoError, imageAssetStore]);
 
   const handleContentChange = useCallback((value: string, fromInput = false) => {
     // ISS-189：抑制窗口期内的 onChange（程序性 setValue 后的 input/markdownUpdated

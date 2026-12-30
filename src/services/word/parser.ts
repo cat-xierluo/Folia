@@ -32,6 +32,14 @@ import {
   createCodeFallback,
 } from './chart-handler';
 import { findHtmlTableBlocks } from '../htmlTableBlockService';
+import { getWordPendingImage, PendingWordImageError, type WordPendingImages } from './pendingImage';
+import { parseCommonmarkSource, decodeMarkdownImageDestination, markdownBlobImageReferences, markdownFenceClose, markdownFenceOpen, markdownImagesInText } from '../markdownImagePathNormalizer';
+
+interface WordPendingExport {
+  images?: WordPendingImages;
+  handledBlobImages: Set<number>;
+  codeLines: Set<number>;
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -42,29 +50,133 @@ import { findHtmlTableBlocks } from '../htmlTableBlockService';
  *
  * @param content  Markdown 源文本
  * @param preset   导出预设，未提供时使用默认预设 (legal)
- * @param options  额外选项（docPath 为本次导出的相对资源路径基准）
+ * @param options  本次导出的相对资源路径基准及内存图片快照
  */
 export async function markdownToDocx(
   content: string,
   preset?: PresetConfig,
-  options?: { fileName?: string; docPath?: string },
+  options?: { fileName?: string; docPath?: string; pendingImages?: WordPendingImages },
 ): Promise<Blob> {
   // 图片读取期间可切换标签开始另一份导出；路径必须始终属于本次调用。
-  return markdownToDocxInner(content, preset, options?.docPath);
+  return markdownToDocxInner(content, preset, options?.docPath, options?.pendingImages);
+}
+
+/** 在 HTMLBlock 内识别注释，不把属性值或原始文本元素里的字面标记当成注释。 */
+function htmlBlockComments(source: string, from: number, to: number, codeRanges: Array<{ from: number; to: number }>): Array<{ from: number; to: number }> {
+  const ranges: Array<{ from: number; to: number }> = [];
+  const rawText = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+  let cursor = from;
+  let rawTag: string | undefined;
+  while (cursor < to) {
+    if (rawTag) {
+      if (rawTag === 'plaintext') break;
+      const close = new RegExp(`</${rawTag}(?=[\\s/>])`, 'ig');
+      close.lastIndex = cursor;
+      const match = close.exec(source);
+      if (!match || match.index >= to) break;
+      cursor = match.index;
+      rawTag = undefined;
+    }
+    const start = source.indexOf('<', cursor);
+    if (start < 0 || start >= to) break;
+    if (source.startsWith('<!--', start)) {
+      // 注释可跨过 HTMLBlock 的空行边界；代码中的闭合标记是字面内容。
+      const endMatch = /^(?:<!-->|<!--->)|--!?>/g;
+      const remainder = source.slice(start);
+      let match: RegExpExecArray | null;
+      let end = -1;
+      while ((match = endMatch.exec(remainder))) {
+        const position = start + match.index;
+        if (!codeRanges.some((range) => position >= range.from && position < range.to)) {
+          end = position + match[0].length;
+          break;
+        }
+      }
+      if (end < 0) {
+        const line = source.slice(0, start).split('\n').length;
+        throw new Error(`Unclosed HTML comment at line ${line}; export stopped to preserve document contents.`);
+      }
+      let part = start;
+      for (const range of codeRanges) {
+        if (range.to <= part || range.from >= end) continue;
+        if (range.from > part) ranges.push({ from: part, to: range.from });
+        part = Math.max(part, range.to);
+      }
+      if (part < end) ranges.push({ from: part, to: end });
+      cursor = end;
+      continue;
+    }
+    const tag = /^<\s*(\/?)([A-Za-z][A-Za-z0-9:-]*)/.exec(source.slice(start, to));
+    if (!tag) { cursor = start + 1; continue; }
+    let end = start + tag[0].length;
+    let quote = '';
+    for (; end < to; end++) {
+      const char = source[end];
+      if (quote) { if (char === quote) quote = ''; }
+      else if (char === '"' || char === "'") quote = char;
+      else if (char === '>') { end++; break; }
+    }
+    const name = tag[2].toLowerCase();
+    if (!tag[1] && rawText.has(name)) rawTag = name;
+    cursor = end;
+  }
+  return ranges;
 }
 
 async function markdownToDocxInner(
   content: string,
   preset?: PresetConfig,
   docPath?: string,
+  pendingImages?: WordPendingImages,
 ): Promise<Blob> {
   const config = preset ?? getPreset(DEFAULT_PRESET_ID);
 
-  // 1. 预处理：去除 HTML 注释
-  const processed = content.replace(/<!--[\s\S]*?-->/g, '');
+  // 源位置始终对应原文；仅遮盖语法树确认的注释，保持 CRLF 和字符偏移。
+  const comments: Array<{ from: number; to: number }> = [];
+  const codeLines = new Set<number>();
+  const codeRanges: Array<{ from: number; to: number }> = [];
+  const htmlBlocks: Array<{ from: number; to: number }> = [];
+  parseCommonmarkSource(content).iterate({
+    enter(node) {
+      if (node.name === 'Comment' || node.name === 'CommentBlock') {
+        comments.push({ from: node.from, to: node.to });
+        return false;
+      }
+      if (node.name === 'HTMLBlock') {
+        htmlBlocks.push({ from: node.from, to: node.to });
+        return false;
+      }
+      if (node.name === 'FencedCode' || node.name === 'CodeBlock' || node.name === 'InlineCode') {
+        codeRanges.push({ from: node.from, to: node.to });
+      }
+      if (node.name === 'CodeBlock') {
+        let start = content.lastIndexOf('\n', node.from - 1) + 1;
+        while (start < node.to) {
+          codeLines.add(start);
+          const next = content.indexOf('\n', start);
+          if (next < 0) break;
+          start = next + 1;
+        }
+        return false;
+      }
+    },
+  });
+  for (const block of htmlBlocks) comments.push(...htmlBlockComments(content, block.from, block.to, codeRanges));
+  comments.sort((a, b) => b.from - a.from);
+  let processed = content;
+  for (const { from, to } of comments) {
+    processed = processed.slice(0, from) + processed.slice(from, to).replace(/[^\r\n]/g, ' ') + processed.slice(to);
+  }
 
-  // 2. 状态机 → 段落
-  const paragraphs = await parseLines(processed, config, docPath);
+  const pendingExport: WordPendingExport = { images: pendingImages, handledBlobImages: new Set(), codeLines };
+  const paragraphs = await parseLines(processed, config, docPath, pendingExport);
+  const positions: Array<{ url: string; from: number }> = [];
+  markdownBlobImageReferences(content, undefined, positions);
+  const missing = positions.filter(({ from }) => !pendingExport.handledBlobImages.has(from));
+  if (missing.length) {
+    const lines = missing.map(({ from }) => content.slice(0, from).split('\n').length);
+    throw new PendingWordImageError('unsupportedPlacement', [...new Set(lines)].sort((a, b) => a - b));
+  }
 
   // 3. 组装文档
   const doc = new Document({
@@ -113,14 +225,14 @@ async function markdownToDocxInner(
 type ParserState = 'normal' | 'code_block' | 'mermaid_block';
 
 // Exported for Word export parser regression tests.
-export async function parseLines(content: string, config: PresetConfig, docPath?: string): Promise<FileChild[]> {
+export async function parseLines(content: string, config: PresetConfig, docPath?: string, pendingExport?: WordPendingExport): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const tableBlocks = findHtmlTableBlocks(content);
   let cursor = 0;
 
   for (const block of tableBlocks) {
     if (block.start > cursor) {
-      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config, docPath));
+      paragraphs.push(...await parseMarkdownLines(content.slice(cursor, block.start), config, docPath, pendingExport, cursor));
     }
 
     paragraphs.push(createHtmlTable(block.html, config));
@@ -128,19 +240,20 @@ export async function parseLines(content: string, config: PresetConfig, docPath?
   }
 
   if (cursor < content.length) {
-    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config, docPath));
+    paragraphs.push(...await parseMarkdownLines(content.slice(cursor), config, docPath, pendingExport, cursor));
   }
 
   return paragraphs;
 }
 
-async function parseMarkdownLines(content: string, config: PresetConfig, docPath?: string): Promise<FileChild[]> {
+async function parseMarkdownLines(content: string, config: PresetConfig, docPath?: string, pendingExport?: WordPendingExport, baseOffset = 0): Promise<FileChild[]> {
   const paragraphs: FileChild[] = [];
   const lines = content.split('\n');
 
   let state: ParserState = 'normal';
   let buffer: string[] = [];
   let codeLanguage = '';
+  let fenceMarker = '';
 
   // 用于暂存连续引用行和连续表格行
   let quoteBuffer: string[] = [];
@@ -170,12 +283,15 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
     }
   };
 
+  let lineOffset = baseOffset;
   for (const rawLine of lines) {
+    const currentOffset = lineOffset;
+    lineOffset += rawLine.length + 1;
     const line = rawLine;
 
     // ---- code_block ----
     if (state === 'code_block') {
-      if (line.trimStart().startsWith('```')) {
+      if (markdownFenceClose(line, fenceMarker)) {
         paragraphs.push(...addCodeBlock(buffer, codeLanguage, config));
         buffer = [];
         state = 'normal';
@@ -187,7 +303,7 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
 
     // ---- mermaid_block ----
     if (state === 'mermaid_block') {
-      if (line.trimStart().startsWith('```')) {
+      if (markdownFenceClose(line, fenceMarker)) {
         paragraphs.push(...createMermaidFallback(buffer.join('\n'), config));
         buffer = [];
         state = 'normal';
@@ -199,21 +315,20 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
 
     // ---- normal ----
 
-    // Mermaid 代码块
-    if (line.trimStart().startsWith('```mermaid')) {
+    if (pendingExport?.codeLines.has(currentOffset)) {
       flushQuote();
       flushTable();
-      state = 'mermaid_block';
-      buffer = [];
+      paragraphs.push(...addCodeBlock([line.replace(/^(?: {4}|\t)/, '')], '', config));
       continue;
     }
 
-    // 普通代码块
-    if (line.trimStart().startsWith('```')) {
+    const opening = markdownFenceOpen(line);
+    if (opening) {
       flushQuote();
       flushTable();
-      codeLanguage = line.trimStart().slice(3).trim();
-      state = 'code_block';
+      fenceMarker = opening;
+      codeLanguage = line.trimStart().slice(opening.length).trim();
+      state = opening[0] === '`' && codeLanguage === 'mermaid' ? 'mermaid_block' : 'code_block';
       buffer = [];
       continue;
     }
@@ -269,11 +384,23 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
     flushQuote();
 
     // 7. 图片（独立行）
-    const imgMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    const imageLine = line.trim();
+    const images = markdownImagesInText(imageLine);
+    const imgMatch = images.length === 1 && images[0].start === 0 && images[0].end === imageLine.length ? images[0] : undefined;
     if (imgMatch) {
       flushTable();
-      const imgParagraphs = await addImage(imgMatch[2], imgMatch[1], config, docPath);
+      const imgParagraphs = await addImage(decodeMarkdownImageDestination(imgMatch.destination), imgMatch.alt, config, docPath, pendingExport);
       paragraphs.push(...imgParagraphs);
+      if (pendingExport && /^blob:/i.test(decodeMarkdownImageDestination(imgMatch.destination))) {
+        pendingExport.handledBlobImages.add(currentOffset + line.indexOf(imageLine) + imgMatch.start);
+      }
+      continue;
+    }
+    // 兼容原有非临时图片的宽松路径（例如未经规范化的含空格路径）。
+    const legacyImage = imageLine.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    if (legacyImage && !/^<?blob:/i.test(legacyImage[2])) {
+      flushTable();
+      paragraphs.push(...await addImage(legacyImage[2], legacyImage[1], config, docPath, pendingExport));
       continue;
     }
 
@@ -727,7 +854,11 @@ async function addImage(
   alt: string,
   config: PresetConfig,
   docPath?: string,
+  pendingExport?: WordPendingExport,
 ): Promise<Paragraph[]> {
+  // blob 是内存对象标识，不是磁盘路径。失效的内存图片不应默默生成不完整的 Word。
+  const pending = /^blob:/i.test(url) ? getWordPendingImage(url, pendingExport?.images) : undefined;
+  if (pending) alt = alt.replace(/（待落盘）$/u, '');
   const caption = createImageCaption(alt, config);
   // 创建文本占位符（降级方案）
   const createPlaceholder = (): Paragraph =>
@@ -758,7 +889,10 @@ async function addImage(
 
     // Data URI：解析 base64 数据
     const dataUriMatch = url.match(/^data:image\/([a-z+]+);base64,(.+)$/i);
-    if (dataUriMatch) {
+    if (pending) {
+      data = pending.bytes;
+      imageType = pending.type;
+    } else if (dataUriMatch) {
       const mimeSub = dataUriMatch[1].toLowerCase();
       imageType = mimeToDocxType(mimeSub);
       const base64 = dataUriMatch[2];
@@ -835,6 +969,7 @@ async function addImage(
       ...caption,
     ];
   } catch {
+    if (pending) throw new PendingWordImageError('invalid');
     // 读取或解析失败时优雅降级为文本占位符
     return [createPlaceholder(), ...caption];
   }

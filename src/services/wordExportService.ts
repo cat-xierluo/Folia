@@ -1,17 +1,19 @@
 import { save } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { DEFAULT_PRESET_ID, getPreset, markdownToDocx, type PresetConfig, type PresetId } from './word';
+import type { WordPendingImages } from './word/pendingImage';
 
 export async function exportToWord(
   content: string,
   fileName: string,
   preset: PresetId | PresetConfig = DEFAULT_PRESET_ID,
   docPath?: string,
+  pendingImages?: WordPendingImages,
 ): Promise<void> {
   const presetConfig = typeof preset === 'string' ? getPreset(preset) : preset;
   // 1. Get the blob from the conversion engine
   // ISS-201 review MAJOR-2:传文档路径,图片相对 url 按文档目录解析为绝对路径。
-  const blob = await markdownToDocx(content, presetConfig, { fileName, docPath });
+  const blob = await markdownToDocx(content, presetConfig, { fileName, docPath, pendingImages });
 
   // 2. Derive default output path (replace .md/.markdown/.html with .docx)
   const defaultName = fileName.replace(/\.(md|markdown|html)$/i, '.docx') || 'document.docx';

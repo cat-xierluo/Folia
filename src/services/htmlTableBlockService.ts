@@ -1,3 +1,5 @@
+import { markdownFenceClose, parseCommonmarkSource } from './markdownImagePathNormalizer';
+
 export interface HtmlTableBlock {
   index: number;
   start: number;
@@ -35,12 +37,7 @@ function findFencedCodeRanges(source: string): SourceRange[] {
     const line = source.slice(lineStart, hasLineBreak ? lineEnd : source.length).replace(/\r$/, '');
 
     if (activeFenceMarker) {
-      const closeMatch = line.match(FENCE_OPEN_PATTERN);
-      if (
-        closeMatch &&
-        closeMatch[1][0] === activeFenceMarker &&
-        closeMatch[1].length >= activeFenceLength
-      ) {
+      if (markdownFenceClose(line, activeFenceMarker.repeat(activeFenceLength))) {
         ranges.push({ start: activeFenceStart, end: hasLineBreak ? lineEnd + 1 : source.length });
         activeFenceMarker = null;
         activeFenceLength = 0;
@@ -67,17 +64,21 @@ function findFencedCodeRanges(source: string): SourceRange[] {
 
 function findHtmlCommentRanges(source: string): SourceRange[] {
   const ranges: SourceRange[] = [];
-  let cursor = 0;
-
-  while (cursor < source.length) {
-    const start = source.indexOf('<!--', cursor);
-    if (start === -1) break;
-
-    const close = source.indexOf('-->', start + 4);
-    const end = close === -1 ? source.length : close + 3;
-    ranges.push({ start, end });
-    cursor = end;
-  }
+  parseCommonmarkSource(source).iterate({
+    enter(node) {
+      if (node.name === 'Comment' || node.name === 'CommentBlock') {
+        ranges.push({ start: node.from, end: node.to });
+        return false;
+      }
+      if (node.name === 'HTMLBlock') {
+        const html = source.slice(node.from, node.to);
+        for (const match of html.matchAll(/<!--[\s\S]*?(?:-->|$)/g)) {
+          ranges.push({ start: node.from + match.index, end: node.from + match.index + match[0].length });
+        }
+        return false;
+      }
+    },
+  });
 
   return ranges;
 }
@@ -147,7 +148,17 @@ function mergeRanges(ranges: SourceRange[]): SourceRange[] {
 }
 
 function findIgnoredRanges(source: string): SourceRange[] {
+  const indentedCode: SourceRange[] = [];
+  parseCommonmarkSource(source).iterate({
+    enter(node) {
+      if (node.name === 'CodeBlock') {
+        indentedCode.push({ start: node.from, end: node.to });
+        return false;
+      }
+    },
+  });
   return mergeRanges([
+    ...indentedCode,
     ...findFencedCodeRanges(source),
     ...findHtmlCommentRanges(source),
     ...findRawTextElementRanges(source),

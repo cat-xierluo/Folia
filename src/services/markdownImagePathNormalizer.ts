@@ -1,3 +1,11 @@
+import { commonmarkLanguage } from '@codemirror/lang-markdown';
+import { unicodeCaseFold } from './unicodeCaseFold';
+
+/** Lezer 需要 LF 换行；把 CR 替换为空格以保持所有源码偏移。 */
+export function parseCommonmarkSource(markdown: string) {
+  return commonmarkLanguage.parser.parse(markdown.replace(/\r(?=\n)/g, ' '));
+}
+
 /**
  * Markdown 图片目标地址空格归一化（ISS-194）。
  *
@@ -201,6 +209,128 @@ export function hasPendingManagedImage(markdown: string): boolean {
   return pending;
 }
 
+/** 与 Word 解析共享围栏判定：闭合字符、长度及行尾均须匹配。 */
+export function markdownFenceOpen(line: string): string | null {
+  return FENCE_OPEN_PATTERN.exec(line.replace(/\r$/, ''))?.[1] ?? null;
+}
+
+export function markdownFenceClose(line: string, marker: string): boolean {
+  const closing = FENCE_CLOSE_PATTERN.exec(line.replace(/\r$/, ''))?.[1];
+  return !!closing && closing[0] === marker[0] && closing.length >= marker.length;
+}
+
+export interface MarkdownImageReference { start: number; end: number; alt: string; destination: string }
+
+/** 扫描单行图片。支持尖括号、可选标题及目标内配对括号；忽略转义图片。 */
+export function markdownImagesInText(text: string): MarkdownImageReference[] {
+  const result: MarkdownImageReference[] = [];
+  const opener = /!\[((?:[^\]\\]|\\.)*)\]\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = opener.exec(text))) {
+    let slashes = 0;
+    for (let j = match.index - 1; j >= 0 && text[j] === '\\'; j--) slashes++;
+    if (slashes % 2) continue;
+    let i = opener.lastIndex;
+    while (text[i] === ' ' || text[i] === '\t') i++;
+    let destination: string;
+    if (text[i] === '<') {
+      const start = ++i;
+      while (i < text.length && text[i] !== '>') {
+        if (text[i] === '\\') i++;
+        i++;
+      }
+      if (i >= text.length) continue;
+      destination = text.slice(start, i++);
+    } else {
+      const start = i;
+      let depth = 0;
+      while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) { i += 2; continue; }
+        if (text[i] === '(') depth++;
+        else if (text[i] === ')') { if (!depth) break; depth--; }
+        if (/\s/.test(text[i]) && depth === 0) break;
+        i++;
+      }
+      if (depth !== 0) continue;
+      destination = text.slice(start, i);
+    }
+    if (!destination) continue;
+    const rest = text.slice(i);
+    const close = /^(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\)))?[ \t]*\)/.exec(rest);
+    if (!close) continue;
+    const end = i + close[0].length;
+    result.push({ start: match.index, end, alt: match[1], destination });
+    opener.lastIndex = end;
+  }
+  return result;
+}
+
+/** CommonMark 地址先解反斜杠标点，再解 HTML 字符引用。 */
+export function decodeMarkdownImageDestination(value: string): string {
+  const textarea = document.createElement('textarea');
+  return value.replace(/\\([\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])|&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});/g, (match, escaped: string | undefined) => {
+    if (escaped !== undefined) return escaped;
+    textarea.innerHTML = match;
+    return textarea.value;
+  });
+}
+
+/** 独立于 Word 行解析器核对真实图片，避免未支持的语法静默丢失临时图。 */
+export function markdownBlobImageReferences(markdown: string, locations?: Map<string, number[]>, positions?: Array<{ url: string; from: number }>): Map<string, number> {
+  const references = new Map<string, number>();
+  const definitions = new Map<string, string>();
+  const images: Array<{ destination?: string; label?: string; from: number }> = [];
+  // Reference labels are matched by their original label text and Unicode
+  // folding. Destination escapes/entities have a separate decoding rule.
+  const normalizeLabel = (label: string) => unicodeCaseFold(
+    label.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '').replace(/[ \t\r\n]+/g, ' '),
+  );
+  const add = (url: string, from: number) => {
+    if (!/^blob:/i.test(url)) return;
+    references.set(url, (references.get(url) ?? 0) + 1);
+    positions?.push({ url, from });
+    if (locations) {
+      const lines = locations.get(url) ?? [];
+      lines.push(markdown.slice(0, from).split('\n').length);
+      locations.set(url, lines);
+    }
+  };
+  const source = (from: number, to: number) => markdown.slice(from, to);
+  const destination = (raw: string) => decodeMarkdownImageDestination(raw.startsWith('<') && raw.endsWith('>') ? raw.slice(1, -1) : raw);
+  parseCommonmarkSource(markdown).iterate({
+    enter(node) {
+      if (node.name === 'LinkReference') {
+        const label = node.node.getChild('LinkLabel');
+        const url = node.node.getChild('URL');
+        if (label && url) {
+          const key = normalizeLabel(source(label.from + 1, label.to - 1));
+          const value = destination(source(url.from, url.to));
+          if (!definitions.has(key)) definitions.set(key, value);
+        }
+        return false;
+      }
+      if (node.name === 'Image') {
+        const url = node.node.getChild('URL');
+        const label = node.node.getChild('LinkLabel');
+        const marks = node.node.getChildren('LinkMark');
+        const alt = marks.length >= 2 ? source(marks[0].to, marks[1].from) : '';
+        const reference = label ? source(label.from + 1, label.to - 1) : alt;
+        images.push(url ? { destination: destination(source(url.from, url.to)), from: node.from } : { label: normalizeLabel(reference || alt), from: node.from });
+        return false;
+      }
+      if (node.name === 'HTMLBlock' || node.name === 'HTMLTag') {
+        // template 内容惰性解析，不附着 DOM，也不触发图片加载。
+        const template = document.createElement('template');
+        template.innerHTML = source(node.from, node.to);
+        for (const img of template.content.querySelectorAll('img[src]')) add(img.getAttribute('src') ?? '', node.from);
+        return false;
+      }
+    },
+  });
+  for (const image of images) add(image.destination ?? definitions.get(image.label ?? '') ?? '', image.from);
+  return references;
+}
+
 function mapImageText(markdown: string, transform: (text: string) => string): string {
   if (!markdown || !markdown.includes('](')) return markdown;
 
@@ -219,18 +349,17 @@ function mapImageText(markdown: string, transform: (text: string) => string): st
 
     if (fenceMarker !== null) {
       out.push(line);
-      const closing = FENCE_CLOSE_PATTERN.exec(content);
-      if (closing && closing[1].charAt(0) === fenceMarker.charAt(0) && closing[1].length >= fenceMarker.length) {
+      if (markdownFenceClose(content, fenceMarker)) {
         fenceMarker = null;
       }
       continue;
     }
 
-    const opening = FENCE_OPEN_PATTERN.exec(content);
+    const opening = markdownFenceOpen(content);
     if (opening) {
       // 开栏行本身（含 info string）不改写——info string 里出现 `![](` 也是
       // 代码语义的一部分（如 markdown 教学文档的示例围栏）。
-      fenceMarker = opening[1];
+      fenceMarker = opening;
       out.push(line);
       continue;
     }
