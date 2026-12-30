@@ -334,6 +334,18 @@ describe('resolveLocalImages (ISS-206 data URL 通路)', () => {
   });
 
 
+  it('reports legacy asset localhost media without a document path', async () => {
+    const { resolveLocalImages: resolve, LOCAL_MEDIA_FAILURE_EVENT } = await importFresh();
+    const container = document.createElement('div');
+    container.innerHTML = '<video src="https://asset.localhost/%2Fcase%2Fclip.mp4"></video>';
+    const listener = vi.fn();
+    container.addEventListener(LOCAL_MEDIA_FAILURE_EVENT, listener);
+    await resolve(container, undefined);
+    expect(listener).toHaveBeenCalledOnce();
+    expect((listener.mock.calls[0][0] as CustomEvent<string>).detail).toBe('unavailable');
+    expect(invokedPaths).toEqual([]);
+  });
+
   it('reports oversized, unavailable and unmigratable media without rewriting the source', async () => {
     vi.resetModules();
     vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (_cmd: string, { path }: { path: string }) => {

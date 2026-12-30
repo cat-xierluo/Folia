@@ -6,7 +6,7 @@ export const FOLIA_PRESENTATION_MESSAGE_TYPE = 'folia-html-presentation';
 
 export type HtmlPresentationCommand = 'previous' | 'next';
 
-type ReadPresentationFile = (path: string) => Promise<Uint8Array | ArrayBuffer>;
+type ReadPresentationFile = (path: string, mediaOnly?: boolean) => Promise<Uint8Array | ArrayBuffer>;
 
 const MESSAGE_SOURCE = FOLIA_PRESENTATION_MESSAGE_TYPE;
 
@@ -358,7 +358,7 @@ async function inlineBinaryElementAttribute(
       return;
     }
     let resource: { path: string; data: Uint8Array | ArrayBuffer };
-    try { resource = { path, data: await readFile(path) }; }
+    try { resource = { path, data: await readFile(path, legacy !== undefined ? true : undefined) }; }
     catch (error) {
       onMediaFailure?.(String(error).includes('exceeds the') ? 'oversize' : 'unavailable');
       return;
@@ -387,8 +387,6 @@ async function inlineLocalResources(
   readFile: ReadPresentationFile,
   onMediaFailure?: (reason: string) => void,
 ): Promise<string> {
-  if (!filePath) return source;
-
   const doc = parseHtmlDocument(source);
   await Promise.all([
     inlineScriptResources(doc, filePath, readFile),

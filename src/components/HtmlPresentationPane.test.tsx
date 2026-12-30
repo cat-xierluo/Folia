@@ -78,6 +78,15 @@ describe('HtmlPresentationPane', () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
+  it('shows a migration warning for legacy media without a file path', async () => {
+    await act(async () => {
+      root.render(<HtmlPresentationPane source={'<video src="asset://localhost/%2Fcase%2Fclip.mp4"></video>'} onBack={vi.fn()} />);
+      await flushPromises();
+      await flushPromises();
+    });
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('无法加载或迁移');
+  });
+
   it('刷新按钮重新构建 srcDoc 并重新挂载 iframe', async () => {
     await act(async () => {
       root.render(

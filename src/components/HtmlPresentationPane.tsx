@@ -36,27 +36,28 @@ export function HtmlPresentationPane({ source, filePath, onBack }: HtmlPresentat
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [filePath, source, refreshToken],
   );
-  const shouldInlineLocalResources = Boolean(filePath && '__TAURI_INTERNALS__' in window);
+  const shouldInlineLocalResources = !filePath || '__TAURI_INTERNALS__' in window;
   const srcDocKey = `${filePath ?? ''}\u0000${source}\u0000${refreshToken}`;
   const [inlinedSrcDoc, setInlinedSrcDoc] = useState<{ key: string; doc: string } | null>(null);
-  const effectiveSrcDoc = shouldInlineLocalResources && inlinedSrcDoc?.key !== srcDocKey
-    ? EMPTY_PRESENTATION_DOCUMENT
-    : inlinedSrcDoc?.doc ?? srcDoc;
+  const effectiveSrcDoc = shouldInlineLocalResources
+    ? (inlinedSrcDoc?.key === srcDocKey ? inlinedSrcDoc.doc : EMPTY_PRESENTATION_DOCUMENT)
+    : srcDoc;
 
   useEffect(() => {
-    if (!filePath || !shouldInlineLocalResources) return;
+    if (!shouldInlineLocalResources) return;
 
     let cancelled = false;
     // ISS-201：资源读取走受控 Rust 命令（媒体扩展名白名单 + denied-root 黑
     // 名单 + canonicalize 防逃逸），不再依赖 fs 插件宽泛 allow-*。
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) => async (path: string) => {
-        const data = await invoke<ArrayBuffer | Uint8Array | number[]>('read_presentation_resource', { path });
+    const reader = filePath ? import('@tauri-apps/api/core')
+      .then(({ invoke }) => async (path: string, mediaOnly?: boolean) => {
+        const args = mediaOnly ? { path, mediaOnly: true } : { path };
+        const data = await invoke<ArrayBuffer | Uint8Array | number[]>('read_presentation_resource', args);
         if (data instanceof Uint8Array) return data;
         if (data instanceof ArrayBuffer) return new Uint8Array(data);
         return new Uint8Array(data);
-      })
-      .then((readFile) => createHtmlPresentationDocumentWithLocalResources(source, {
+      }) : Promise.resolve(async () => { throw new Error('missing document path'); });
+    void reader.then((readFile) => createHtmlPresentationDocumentWithLocalResources(source, {
         filePath,
         readFile,
         onMediaFailure: (reason) => {

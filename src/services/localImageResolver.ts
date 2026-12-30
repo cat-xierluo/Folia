@@ -205,19 +205,19 @@ export async function resolveLocalImages(
   filePath: string | undefined,
 ): Promise<void> {
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+  const epoch = (resolutionEpoch.get(container) ?? 0) + 1;
+  resolutionEpoch.set(container, epoch);
   if (!filePath) {
     const unresolved = Array.from(container.querySelectorAll('img, source, video, audio')).some((el) =>
       ['src', 'poster'].some((attr) => {
         const raw = el.getAttribute(attr);
-        return Boolean(el.getAttribute(`data-folia-legacy-${attr}`) || (raw && (!isExternalOrDataUrl(raw) || /^asset:/i.test(raw))));
+        return Boolean(el.getAttribute(`data-folia-legacy-${attr}`) || (raw && (!isExternalOrDataUrl(raw) || /^(?:asset:|https?:\/\/asset\.localhost(?:[/:?#]|$))/i.test(raw.trim()))));
       }),
     );
     if (unresolved) container.dispatchEvent(new CustomEvent(LOCAL_MEDIA_FAILURE_EVENT, { detail: 'unavailable' }));
     return;
   }
 
-  const epoch = (resolutionEpoch.get(container) ?? 0) + 1;
-  resolutionEpoch.set(container, epoch);
   let failure = '';
   const reportFailure = (reason: string) => {
     if (reason === 'oversize' || !failure) failure = reason;

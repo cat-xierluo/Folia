@@ -746,12 +746,12 @@ fn read_presentation_resource(path: String, media_only: Option<bool>) -> Result<
   if presentation_resource_mime(&canonical).is_none() {
     return Err(format!("unsupported resource extension: {}", canonical.display()));
   }
-  // 普通编辑 / 阅读媒体只复用既有音视频范围；不可通过后缀差异读取演示脚本等。
+  // 旧媒体迁移仅允许既有图片和音视频类型，原路径与实际目标类型必须一致。
   if media_only.unwrap_or(false) {
     let original = presentation_resource_mime(&resource_path);
     let resolved = presentation_resource_mime(&canonical);
-    if original != resolved || !matches!(resolved, Some("video/mp4" | "video/webm" | "video/ogg" | "audio/mpeg" | "audio/wav" | "audio/ogg" | "audio/mp4" | "audio/aac")) {
-      return Err("resource is not an allowed audio or video type".into());
+    if original != resolved || !(media_mime_type(&canonical).is_some() || matches!(resolved, Some("video/mp4" | "video/webm" | "video/ogg" | "audio/mpeg" | "audio/wav" | "audio/ogg" | "audio/mp4" | "audio/aac"))) {
+      return Err("resource is not an allowed media type".into());
     }
   }
   let metadata = std::fs::metadata(&canonical)
@@ -2975,9 +2975,18 @@ mod tests {
       }
       assert!(read_media_as_data_url(path).is_err());
     }
+    // 合成的普通 SVG 图片走相同的受控媒体通路。
+    let image = dir.join("image.svg");
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
+    std::fs::write(&image, svg).unwrap();
+    match read_presentation_resource(image.to_string_lossy().into_owned(), Some(true)).unwrap().body().unwrap() {
+      tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, svg),
+      _ => panic!("expected image bytes"),
+    }
     let unsupported = dir.join("notes.js");
     std::fs::write(&unsupported, b"ordinary text").unwrap();
     assert!(read_presentation_resource(unsupported.to_string_lossy().into_owned(), Some(true)).is_err());
+    assert!(read_presentation_resource(unsupported.to_string_lossy().into_owned(), None).is_ok());
     let oversized = dir.join("large.mp4");
     std::fs::File::create(&oversized).unwrap().set_len(MAX_MEDIA_BYTES + 1).unwrap();
     let error = read_presentation_resource(oversized.to_string_lossy().into_owned(), Some(true)).err().expect("oversized media must be rejected");
