@@ -6,7 +6,7 @@
 |---|---|---|
 | 桌面框架 | Tauri v2 | 2.11.1 |
 | 前端框架 | React + TypeScript | React 19, TS 6 |
-| 构建工具 | Vite | 8 |
+| 构建工具 | Vite | 8.1.x（安全修复最低 8.1.7） |
 | Markdown 编辑/渲染 | Vditor IR + Vditor.preview() | 3.11.2（Lute 引擎） |
 | 源码编辑器 | CodeMirror 6 | @uiw/react-codemirror 4.25 |
 | 文件操作 | Tauri plugin-dialog / plugin-fs | |
@@ -121,7 +121,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 | 文件 | 职责 |
 |------|------|
-| `fileService.ts` | 封装打开、保存和另存为。取得目标路径后，在本窗口按路径串行准备图片和写入正文。取消选择或准备阶段失效时返回原文件对象 |
+| `fileService.ts` | 封装打开、保存和另存为。桌面文本严格按默认编码解码，非法字节停止装载并显示编码指引；不使用替换字符掩盖非法字节。取得目标路径后，在本窗口按路径串行准备图片和写入正文。取消选择或准备阶段失效时返回原文件对象 |
 | `sessionStore.ts` | 保存和读取各窗口的 v1 快照，按可恢复性控制大小。存储失败返回 false，由 `useSession` 通知状态栏 |
 | `fileWatchService.ts` | 订阅 Rust `watch_path` 监听层 emit 的 `watch:changed` / `watch:error` 事件，懒加载 Tauri event listener、解析载荷并分发给前端监听器；非 Tauri 运行时（浏览器 / 测试）自动 no-op（ISS-162） |
 | `tabWindowService.ts` | 多窗口 tear-off / merge-back 的 IPC 封装：`create_tab_window` / `update_tab_window_tabs` / `close_tab_window` invoke + `tab:tear-off` / `tab:merge-back` / `tab:drop-requested` / `session:full-sync` / `window:closed` 事件订阅；懒监听 + 幂等 + payload 校验 + 非 Tauri 短路（ISS-164 / DEC-102） |
@@ -136,6 +136,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 | `word/presetImport.ts` | 解析和校验用户导入的 JSON 导出预设，基于内置预设做深合并并生成自定义预设 ID |
 | `htmlExportPresets.ts` | HTML 导出预设模型、少量通用内置主题、隐藏 legacy base 兼容项、自定义预设 ID/registry 归一化 |
 | `htmlPresentationService.ts` | HTML 演示模式服务：生成带本地 base href 的 iframe 文档，内联同目录脚本 / 样式 / 图片资源，注入翻页 message bridge，并向演示 iframe 发送上一页 / 下一页命令 |
+| `localImageResolver.ts` | 通过受控 Rust 媒体读取解析本地图片、CSS 和 srcset；同路径 in-flight 去重、最多四路原生读取，成功缓存最多 500 条及 128 MiB 保守字符串体积预算（最近访问逐出）；过时容器或属性结果不回写 |
 | `wechatPreviewService.ts` | HTML 导出兼容服务：清洗 Vditor 渲染结果，按当前 HTML 预设生成预览、剪贴板 HTML、纯文本、导出文件和 JSON 预设导入 / 导出 |
 | `wordPreviewStyle.ts` | 将 Word 导出 `PresetConfig` 映射为 A4 纸张预览 CSS 变量 |
 | `updateService.ts` | 封装 Tauri updater 检查、下载、安装和重启；浏览器预览下返回 unsupported |
@@ -175,6 +176,8 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 ## 启动性能策略
 
+- `AppLayout` 对编辑器、右侧预览、DOCX、HTML 演示及表格弹窗分别设置 `PaneBoundary`。错误只卸载对应子树，编辑模式或标签变化后重新尝试，正文和标签仍由会话管理。边界覆盖 React 渲染及异步模块加载错误，事件回调和编辑器内部异步操作仍由各自的错误处理负责。所见即所得编辑器被卸载时，待上报的输入先同步写入会话，Vditor 销毁时的 blur 回调不再重复提交。
+- `lazyPane` 共享正在加载或已成功的模块。导入失败后，下一次挂载使用新的 `React.lazy` 实例和带重试序号的本地模块地址。生产构建仅在这种重试时读取 Vite 的 `build-manifest.json`，校验分包名，补载清单中的样式并逐个探测静态依赖。静态依赖失败会被浏览器的模块映射记住，此时抛出 `PaneReloadRequired`，由边界提供「重新载入窗口」；会话在页面离开前保存，未保存草稿随之恢复。
 - 首屏只加载应用 shell、Toolbar、StatusBar、WYSIWYG 外壳和少量设置逻辑。
 - Tauri 文件服务从主入口移出，打开、保存、自动保存时才动态加载 dialog/fs 相关代码。
 - CodeMirror 编辑器通过 `React.lazy()` 拆分，仅在用户点击“源码模式”时加载。
@@ -222,6 +225,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 - 窗口：980×680，可调整大小
 - 文件关联：打包配置注册 `.md` / `.markdown` / `.html` / `.htm` / `.docx`。启动时 Rust 侧从命令行参数收集可打开文件，macOS 运行中通过 Tauri `Opened` 事件接收 Finder 再次打开的文件，并通过 `pending_opened_paths` / `opened-paths` 传给前端；前端优先处理系统传入文件，再恢复上次打开文件。系统传入路径、Tauri 原生拖放路径和重新打开上次文件的内容读取由 Rust `read_opened_document` 完成，避免前端 fs 插件缺少对该路径的授权；已有 Markdown / HTML 路径保存由 `write_opened_document` 写回。
+- 原生文档及本地媒体读取先检查路径和 metadata，再在实际打开的文件上核对类型、大小，读取最多既有限额加一个探测字节（文档 10 MiB、媒体及演示资源 20 MiB）；超限拒绝而非返回被截断的数据。并非对所有文件系统竞态或总内存的封顶保证。
 - macOS 标题栏：`titleBarStyle: Overlay` + `hiddenTitle: true`，系统红黄绿按钮覆盖在 WebView 顶部，前端 Toolbar 预留左侧空间；中间空白和居中文件标题使用 `data-tauri-drag-region`，整条 Toolbar 提供 JS `startDragging()` fallback；双击空白区域调用 `toggleMaximize()`；不使用 Electron 风格 `-webkit-app-region`
 - 旧内部 asset URL 兼容候选仅识别 Tauri 已知 host 的编码绝对路径，经既有路径检查与原生读取命令处理；禁用广域 asset 协议。小音视频沿用演示资源的类型白名单及 20 MiB 上限，普通阅读的音视频及演示旧媒体读取使用 `mediaOnly` 收窄原路径与实际目标的媒体类型；Word 纸张预览在当前渲染代次的媒体解析结束后分页；清洗后以惰性展示属性交接旧地址，失败提示不写入正文。演示内联音视频需要 `media-src data:`，不放宽脚本/连接权限。旧大媒体不兼容，待原生验收。
 - CSP：`default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-eval' 'unsafe-inline'; img-src 'self' data: file:; font-src 'self' file:; connect-src 'self'; media-src 'self' file:; frame-src 'self' data: blob:`。HTML 演示模式的同目录 JS / CSS / 图片优先内联到 iframe 文档；`file:` 仅作为图片、字体和媒体资源兜底，外部网络连接仍由 `connect-src 'self'` 默认阻断。
@@ -243,8 +247,9 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 ## 文档保存与会话恢复
 
-- **原生文件路径边界：** 文档读取、写入及二进制导出在表层路径校验后重新核对实际目标及文件类型；新文件校验实际父目录，悬空链接不作为普通新文件处理。媒体及演示资源读取复核实际目标的类型与现有路径约束；监听只用实际路径作安全复核，仍使用原路径作为登记键。前端绝对资源路径的词法归一化只用于安全比较，不替代原生文件系统解析。此机制延续现有边界，不宣称为完整的文件权限隔离或消除所有并发路径竞争。
+- `newDraft` 为未命名草稿记录 `originTabId`，从欢迎页创建时继承该页来源。关闭活动草稿时按 ID 查找仍在本窗口的标签，找不到时沿用末个标签回退规则。来源仅记录 ID，首次保存取得路径后清除。关闭后台草稿不改变当前选择。
 
+- **原生文件路径边界：** 文档读取、写入及二进制导出在表层路径校验后重新核对实际目标及文件类型；新文件校验实际父目录，悬空链接不作为普通新文件处理。媒体及演示资源读取复核实际目标的类型与现有路径约束；监听只用实际路径作安全复核，仍使用原路径作为登记键。前端绝对资源路径的词法归一化只用于安全比较，不替代原生文件系统解析。此机制延续现有边界，不宣称为完整的文件权限隔离或消除所有并发路径竞争。
 - `Tab.autoSaveGuard` 随标签移交、回收和持久化。`conflict` 暂停自动保存并提示用户，`dismissed` 仅收起提示，重新接管标签时再次提示。`verify` 表示接管文本快照（包括干净标签）后或外部重读尚未生效时，自动保存须在同路径写入队列内先核对磁盘与保存基线。读取失败、缺失旧基线或内容不符时保留本地编辑并提示用户处理。成功采用保存或重读结果后解除保护。撤销至保存基线不会自动解除已知冲突，关闭启动恢复、批量关闭或超出标签上限时也保留这些内容。
 - 按路径记录每次修改通知，包括其他窗口移交或回收时带来的已知冲突。手动保存先保留各监听路径当时的版本，再按实际写入目标判断，覆盖另存为、排队和图片准备。新通知使旧重载结果和仍在准备的同路径保存失效。
 - 若原生写入已经发出，回执到达前又收到通知，须重新读取磁盘。仅当字节与本次写入完全一致且核对期间未再变化时才接受回执。核对被同路径的窗口回收通知打断后，活动标签重新调度自动保存并核对最新版本。
@@ -255,6 +260,8 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 - `sessionStore` 的单标签阈值为 262,144 个 UTF-16 码元，单份快照的 JSON 上限为 2,097,152 个码元。仅已保存、路径有效且没有未决冲突的文本标签可以省略正文。超出总量时优先缩减大标签，按各标签实际序列化长度差计算，无需逐个重写全部 JSON。浏览器配额不足时再尝试只保留可重读文件的路径与元数据。
 - 无路径、未保存或路径无效的草稿优先保留。若这些数据仍超出总量，尽量复用同标签同路径的旧副本，同时更新其余标签并报告失败。状态栏提示出现时，最新草稿可能只在内存中。
 - DOCX 转换结果不写入快照，恢复时重新转换。被省略正文的标签以 `draftPersisted=false` 标记，重读前不能将空占位写回。重读失败标记路径无效，本次不循环重试。具有有效正文但原路径已失效的文档可另存。
+
+- 普通无 guard 的 dirty 标签现在也在同路径写入队列执行实际基线核对（不依赖 watcher 通知）。在图片落盘前拒绝不匹配或不可读取的基线；不做闲置轮询，也不是原子 CAS。
 
 ## 多窗口架构（ISS-164 / DEC-102）
 
