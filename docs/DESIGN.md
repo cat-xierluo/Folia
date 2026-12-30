@@ -137,7 +137,7 @@ Folia 的视觉定位是**书卷气 + 工具克制**——像一本排版精良�
 - 中间：文件名视觉居中显示（默认 `opacity: 0`，打开文件或 dirty 后渐入），dirty 标记跟随文件名
 - 右侧：源码模式切换 + Word 预览开关 + Settings 按钮；大纲不再占用顶部按钮位
 - 图标优先使用熟悉但更柔和的语义：打开使用 folder open，保存使用 save，另存为使用 save all；源码使用 braces，Word 预览使用 book open text，设置使用 sliders，降低硬朗工具感
-- macOS 原生窗口标题栏使用 overlay，不显示独立系统标题条；红黄绿按钮浮在 WebView 左上角，Tauri 配置使用 `trafficLightPosition.y = 16` 对齐 44px toolbar 的视觉中线，Toolbar 在 Tauri + macOS 环境下预留 88px 左侧空间
+- macOS 原生窗口标题栏使用 overlay，不显示独立系统标题条；红黄绿按钮浮在 WebView 左上角，主窗口与分离窗口统一配置 `trafficLightPosition = (16, 24)`，在 macOS 27 的离屏 AppKit 原生按钮测量中对齐 44px toolbar 的中线（距窗口顶部 22pt）；Toolbar 在 Tauri + macOS 环境下预留 88px 左侧空间
 - Toolbar 中间空白和标题区域保留 `data-tauri-drag-region`，整条 Toolbar 使用手动 `startDragging()` fallback；按钮本身使用 `data-no-window-drag` 且可点击，双击空白区域触发窗口最大化切换。不要混用 Electron 风格 `-webkit-app-region`，窗口拖动依赖 Tauri capability 授权和 JS fallback。
 - `user-select: none`
 
@@ -260,7 +260,8 @@ color: var(--accent);
 ### App Icon
 
 - 图标主体使用白色圆角底板，外层必须为透明 alpha，不使用实色背景填充角落。
-- macOS `.icns`、Windows `.ico`、Tauri PNG 与 README 展示图应从同一透明圆角源图生成，避免 Dock / Finder 中出现方形底色。
+- macOS `.icns`、Windows `.ico`、Tauri PNG 与 README 展示图沿用统一的透明圆角图标。新版 macOS 通过资源目录中的 Icon Composer `Assets.car` 渲染同一品牌图稿的完整底板，系统负责圆角与外沿效果。macOS 平台配置同时包含 legacy ICNS 与现代资源目录，提供旧版系统的 ICNS fallback。
+- 现代图标的可编辑源为 `src-tauri/icons/macos/Icon.icon`，使用原始未加透明边距的 1024px 品牌图稿。修改源后在 Xcode 26 及以上的 macOS 上运行 `bash scripts/build-macos-icon.sh`，同步提交编译后的 `Assets.car`。
 
 ### 文件名
 

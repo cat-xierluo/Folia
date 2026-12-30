@@ -1260,7 +1260,7 @@ fn create_tab_window(
     builder = builder
       .title_bar_style(TitleBarStyle::Overlay)
       .hidden_title(true)
-      .traffic_light_position(LogicalPosition::new(16.0, 16.0));
+      .traffic_light_position(LogicalPosition::new(16.0, 24.0));
   }
   builder
     .build()
