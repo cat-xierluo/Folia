@@ -1,11 +1,11 @@
 import { diagnosticLog } from '../services/diagnosticLog';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { flushSync } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { createEmptyFile, type TocItem, type OpenedFile } from '../types/document';
+import type { TocItem, OpenedFile } from '../types/document';
 import { hasExternalConflict, type Tab } from '../types/session';
 import type { EditorHistoryApi } from '../types/editor';
 import {
@@ -53,6 +53,8 @@ import {
   type ThemePreset,
 } from '../services/themePresets';
 import { Toolbar } from '../components/Toolbar';
+import { PaneBoundary } from '../components/PaneBoundary';
+import { lazyPane } from '../components/lazyPane';
 import { StatusBar } from '../components/StatusBar';
 import { FloatingToc } from '../components/FloatingToc';
 import { TabBar } from '../components/TabBar';
@@ -79,12 +81,14 @@ const TOC_MIN_WIDTH = 200;
 const TOC_MAX_WIDTH = 480;
 const COMPACT_MAIN_MIN_WIDTH = 400;
 
-const EditorPane = lazy(() =>
-  import('../components/EditorPane').then((module) => ({ default: module.EditorPane })),
+const EditorPane = lazyPane(
+  'EditorPane', async () => (await import('../components/EditorPane')).EditorPane,
+  <div className="editor-pane lazy-pane"><span>源码编辑器加载中</span></div>,
 );
 
-const WysiwygEditorPane = lazy(() =>
-  import('../components/WysiwygEditorPane').then((module) => ({ default: module.WysiwygEditorPane })),
+const WysiwygEditorPane = lazyPane(
+  'WysiwygEditorPane', async () => (await import('../components/WysiwygEditorPane')).WysiwygEditorPane,
+  <div className="wysiwyg-editor-pane lazy-pane"><span>所见即所得编辑器加载中</span></div>,
 );
 
 // ISS-180 闭合（DEC-124 决策 3）：SettingsPage 外壳改为静态导入。仅 7 个非默认
@@ -119,24 +123,37 @@ function preloadNonDefaultSettingsSections() {
   ]);
 }
 
-const DocxPreviewPane = lazy(() =>
-  import('../components/DocxPreviewPane').then((module) => ({ default: module.DocxPreviewPane })),
+const DocxPreviewPane = lazyPane(
+  'DocxPreviewPane', async () => (await import('../components/DocxPreviewPane')).DocxPreviewPane,
+  <div className="preview-shell" />,
 );
 
-const WordPaperPreviewPane = lazy(() =>
-  import('../components/WordPaperPreviewPane').then((module) => ({ default: module.WordPaperPreviewPane })),
+function LoadingPreview({ mode }: { mode: 'word' | 'wechat' | 'html' }) {
+  const { locale } = useSettings();
+  if (mode === 'html') {
+    return <div className="html-presentation-pane lazy-pane" aria-busy="true" aria-label={translate(locale, 'htmlPresentationAria')} />;
+  }
+  const label = mode === 'word' ? 'wordPreviewAria' : 'wechatPreviewAria';
+  return <aside className={`${mode}-preview-panel`} aria-busy="true" aria-label={translate(locale, label)} />;
+}
+
+const WordPaperPreviewPane = lazyPane(
+  'WordPaperPreviewPane', async () => (await import('../components/WordPaperPreviewPane')).WordPaperPreviewPane,
+  <LoadingPreview mode="word" />,
 );
 
-const WechatPreviewPane = lazy(() =>
-  import('../components/WechatPreviewPane').then((module) => ({ default: module.WechatPreviewPane })),
+const WechatPreviewPane = lazyPane(
+  'WechatPreviewPane', async () => (await import('../components/WechatPreviewPane')).WechatPreviewPane,
+  <LoadingPreview mode="wechat" />,
 );
 
-const HtmlPresentationPane = lazy(() =>
-  import('../components/HtmlPresentationPane').then((module) => ({ default: module.HtmlPresentationPane })),
+const HtmlPresentationPane = lazyPane(
+  'HtmlPresentationPane', async () => (await import('../components/HtmlPresentationPane')).HtmlPresentationPane,
+  <LoadingPreview mode="html" />,
 );
 
-const HtmlTableViewerOverlay = lazy(() =>
-  import('../components/HtmlTableViewerOverlay').then((module) => ({ default: module.HtmlTableViewerOverlay })),
+const HtmlTableViewerOverlay = lazyPane(
+  'HtmlTableViewerOverlay', async () => (await import('../components/HtmlTableViewerOverlay')).HtmlTableViewerOverlay,
 );
 
 type AvailableUpdate = Extract<UpdateCheckResult, { status: 'available' }>;
@@ -289,6 +306,7 @@ export function AppLayout() {
     activeFile: file,
     activeTab,
     openInNewTab,
+    newDraft,
     closeTab,
     prepareWindowClose,
     cancelWindowClose,
@@ -817,6 +835,12 @@ export function AppLayout() {
 
   const handleUserInput = useCallback((value: string) => handleContentChange(value, true), [handleContentChange]);
 
+  const handleNewDraft = useCallback(() => {
+    flushInputRef.current?.();
+    setContextMenu(null);
+    newDraft();
+  }, [newDraft]);
+
   const handleToggleEditorMode = useCallback(() => {
     flushInputRef.current?.();
     if (file.fileType === 'docx') return;
@@ -826,12 +850,14 @@ export function AppLayout() {
 
   const handleToggleWordPreview = useCallback(() => {
     if (file.fileType === 'docx') return;
+    flushInputRef.current?.();
     setHtmlPresentationVisible(false);
     updateActiveTabMeta({ rightPanelMode: rightPanelMode === 'word' ? 'none' : 'word' });
   }, [file.fileType, rightPanelMode, updateActiveTabMeta]);
 
   const handleToggleWechatPreview = useCallback(() => {
     if (file.fileType === 'docx') return;
+    flushInputRef.current?.();
     setHtmlPresentationVisible(false);
     updateActiveTabMeta({ rightPanelMode: rightPanelMode === 'wechat' ? 'none' : 'wechat' });
   }, [file.fileType, rightPanelMode, updateActiveTabMeta]);
@@ -1003,6 +1029,21 @@ export function AppLayout() {
       });
     }
   }, [updateState, settings.locale, t]);
+
+  // CodeMirror 在 macOS 把 Ctrl+N 绑定为下移光标。只在捕获阶段接管新建键，
+  // 避免先移动光标或被内层编辑器消费，其余快捷键仍按原顺序处理。
+  useEffect(() => {
+    const onNew = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'n' || e.shiftKey || e.altKey) return;
+      if (e.defaultPrevented || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat || settingsVisible || pendingClose || htmlTableViewer) return;
+      handleNewDraft();
+    };
+    window.addEventListener('keydown', onNew, true);
+    return () => window.removeEventListener('keydown', onNew, true);
+  }, [handleNewDraft, settingsVisible, pendingClose, htmlTableViewer]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -1653,9 +1694,13 @@ export function AppLayout() {
       <span>Word 文件为只读</span>
     </div>
   ) : editorMode === 'source' ? (
-    <Suspense fallback={<div className="editor-pane lazy-pane"><span>源码编辑器加载中</span></div>}>
+    <PaneBoundary
+      key={`source:${activeTabId}`}
+      className="editor-pane"
+      message={t('sourcePaneFailed')}
+      action={{ label: t('returnToVisualEditor'), run: handleToggleEditorMode }}
+    >
       <EditorPane
-        key={activeTabId}
         documentId={activeTabId}
         filePath={file.path}
         history={sourceHistory}
@@ -1665,48 +1710,55 @@ export function AppLayout() {
         headingScrollRequest={sourceHeadingScrollRequest}
         onHistoryApiChange={setHistoryApi}
       />
-    </Suspense>
+    </PaneBoundary>
   ) : shouldShowHtmlPresentation ? (
-    <Suspense fallback={<div className="html-presentation-pane lazy-pane" aria-label={t('htmlPresentationAria')} />}>
+    <PaneBoundary
+      key={`html:${activeTabId}`}
+      className="editor-pane"
+      message={t('previewPaneFailed')}
+      action={{ label: t('htmlPresentationBackLabel'), run: () => setHtmlPresentationVisible(false) }}
+    >
       <HtmlPresentationPane
         source={file.content}
         filePath={resourcePath}
         onBack={() => setHtmlPresentationVisible(false)}
       />
-    </Suspense>
+    </PaneBoundary>
   ) : (
-    <Suspense fallback={<div className="wysiwyg-editor-pane lazy-pane"><span>所见即所得编辑器加载中</span></div>}>
-      <WysiwygEditorPane key={activeTabId} documentId={activeTabId} source={file.content} onChange={handleContentChange} onUserInput={handleUserInput} flushInputRef={flushInputRef} onViewComplexTable={handleHtmlTableView} filePath={resourcePath} onHistoryApiChange={setHistoryApi} />
-    </Suspense>
+    <PaneBoundary
+      key={`wysiwyg:${activeTabId}`}
+      className="editor-pane"
+      message={t('editorInitFailed')}
+      action={{ label: t('switchToSource'), run: handleToggleEditorMode }}
+    >
+      <WysiwygEditorPane documentId={activeTabId} source={file.content} onChange={handleContentChange} onUserInput={handleUserInput} flushInputRef={flushInputRef} onViewComplexTable={handleHtmlTableView} filePath={resourcePath} onHistoryApiChange={setHistoryApi} />
+    </PaneBoundary>
   );
 
+  const closeRightPanel = () => updateActiveTabMeta({ rightPanelMode: 'none' });
   const rightPanel = rightPanelMode === 'word' && !isDocx ? (
-    <Suspense fallback={<aside className="word-preview-panel" aria-label={t('wordPreviewAria')} />}>
-      <WordPaperPreviewPane
-        source={file.content}
-        previewWidth={rightPanelLayoutWidth}
-        canExport={Boolean(file.path)}
-        onExportWord={handleExportWord}
-        onClose={() => updateActiveTabMeta({ rightPanelMode: 'none' })}
-        filePath={resourcePath}
-      />
-    </Suspense>
+    <WordPaperPreviewPane
+      source={file.content}
+      previewWidth={rightPanelLayoutWidth}
+      canExport={Boolean(file.path)}
+      onExportWord={handleExportWord}
+      onClose={closeRightPanel}
+      filePath={resourcePath}
+    />
   ) : rightPanelMode === 'wechat' && !isDocx ? (
-    <Suspense fallback={<aside className="wechat-preview-panel" aria-label={t('wechatPreviewAria')} />}>
-      <WechatPreviewPane
-        source={file.content}
-        fileName={file.name}
-        onClose={() => updateActiveTabMeta({ rightPanelMode: 'none' })}
-        filePath={resourcePath}
-      />
-    </Suspense>
+    <WechatPreviewPane
+      source={file.content}
+      fileName={file.name}
+      onClose={closeRightPanel}
+      filePath={resourcePath}
+    />
   ) : null;
 
   const docxPane = (
     <div className="docx-preview-area">
-      <Suspense fallback={<div className="preview-shell" />}>
+      <PaneBoundary key={activeTabId} className="preview-shell" message={t('previewPaneFailed')}>
         <DocxPreviewPane html={file.docxHtml ?? ''} />
-      </Suspense>
+      </PaneBoundary>
     </div>
   );
   const appStyle = {
@@ -1786,7 +1838,7 @@ export function AppLayout() {
             recentFiles={session.recentFiles}
             onOpenFile={handleOpen}
             onOpenRecent={(path) => { void handleOpenPath(path); }}
-            onNew={() => session.openInNewTab(createEmptyFile())}
+            onNew={handleNewDraft}
             onRemoveRecent={(path) => session.removeRecentFile(path)}
             onClearRecent={() => session.clearRecentFiles()}
           />
@@ -1834,7 +1886,16 @@ export function AppLayout() {
             onDoubleClick={() => setRightPanelWidth(460)}
           />
         )}
-        {rightPanel}
+        {rightPanel && (
+          <PaneBoundary
+            key={`${rightPanelMode}:${activeTabId}`}
+            className={rightPanelMode === 'word' ? 'word-preview-panel' : 'wechat-preview-panel'}
+            message={t('previewPaneFailed')}
+            action={{ label: t('closePreviewLabel'), run: closeRightPanel }}
+          >
+            {rightPanel}
+          </PaneBoundary>
+        )}
       </div>
       <StatusBar
         key={activeTabId}
@@ -1882,12 +1943,17 @@ export function AppLayout() {
         />
       )}
       {htmlTableViewer && (
-        <Suspense fallback={null}>
+        <PaneBoundary
+          overlayClassName="html-table-viewer-overlay"
+          className="html-table-viewer-dialog"
+          message={t('previewPaneFailed')}
+          action={{ label: t('htmlTableViewerCloseLabel'), run: handleCloseHtmlTableViewer }}
+        >
           <HtmlTableViewerOverlay
             block={htmlTableViewer.block}
             onClose={handleCloseHtmlTableViewer}
           />
-        </Suspense>
+        </PaneBoundary>
       )}
       {pendingClose && (
         <ConfirmCloseDialog

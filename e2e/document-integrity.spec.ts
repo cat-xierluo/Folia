@@ -190,6 +190,332 @@ async function openDocument(page: Page, content: string, options: {
   await page.goto(options.childLabel ? '/?mode=tab-window&label=' + options.childLabel + '&tabIds=sibling' : '/');
 }
 
+// 同时覆盖 Vite 开发入口与发布构建的分包。只拦截指定面板，不依赖打包哈希。
+async function blockPane(page: Page, name: string) {
+  let offline = true;
+  let attempts = 0;
+  await page.route(new RegExp('/' + name + '(?:-[\\w-]+\\.js|\\.tsx)(?:\\?.*)?$'), (route) => {
+    attempts++;
+    return offline ? route.abort('failed') : route.continue();
+  });
+  return { attempts: () => attempts, recover: () => { offline = false; } };
+}
+
+test('面板隔离：预览加载失败不影响正文编辑，恢复后在原页重试', async ({ page }) => {
+  const word = await blockPane(page, 'WordPaperPreviewPane');
+  await openDocument(page, '原稿', { sibling: true, cleanSibling: true });
+  const editor = page.locator('.cm-content');
+  await expect(editor).toHaveText('原稿');
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('补充');
+  await page.getByRole('button', { name: 'Word 预览' }).click();
+  const alert = page.locator('.pane-error');
+  await expect(alert).toBeVisible();
+  expect(word.attempts()).toBeGreaterThan(0);
+  await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+  await expect(editor).toHaveText('原稿补充');
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('再改');
+  await expect(editor).toHaveText('原稿补充再改');
+  const node = await editor.elementHandle();
+  const attempts = word.attempts();
+  word.recover();
+  await alert.getByRole('button', { name: '重试' }).click();
+  await expect(page.locator('.word-paper').first()).toContainText('原稿补充再改');
+  expect(word.attempts()).toBeGreaterThan(attempts);
+  expect(await node!.evaluate((el) => el.isConnected)).toBe(true);
+  await expect(alert).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+});
+
+test('面板隔离：源码加载持续失败可返回、切换标签，重新进入可恢复', async ({ page }) => {
+  const source = await blockPane(page, 'EditorPane');
+  await openDocument(page, '证据', { editor: 'wysiwyg', sibling: true, cleanSibling: true });
+  const live = page.locator('.vditor-ir .vditor-reset');
+  await expect(live).toContainText('证据');
+  await live.locator('p').first().click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('补正');
+  await page.keyboard.press('Control+Alt+s');
+  const alert = page.locator('.pane-error');
+  await expect(alert).toBeVisible();
+  const count = source.attempts();
+  expect(count).toBeGreaterThan(0);
+  await alert.getByRole('button', { name: '重试' }).click();
+  await expect.poll(source.attempts).toBeGreaterThan(count);
+  await expect(alert).toBeVisible();
+  await alert.getByRole('button', { name: '返回所见即所得' }).click();
+  await expect(live).toContainText('证据补正');
+  await expect(page.locator('[data-dirty]')).toHaveCount(1);
+  await page.getByRole('button', { name: '源码模式' }).click();
+  await expect(alert).toBeVisible();
+  source.recover();
+  await page.locator('.tabbar-tab').nth(1).click();
+  await expect(page.locator('.cm-content')).toHaveText('副本原文');
+  await page.locator('.tabbar-tab').first().click();
+  await expect(page.locator('.cm-content')).toContainText('证据补正');
+  expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+});
+
+for (const entry of ['Meta+n', 'Control+n', '欢迎页']) {
+  test('新建草稿放弃后回到发起标签：' + entry, async ({ page }) => {
+    await openDocument(page, '原稿', { sibling: true, cleanSibling: true, siblingPath: '/synthetic/B.md' });
+    const editor = page.locator('.cm-content');
+    await expect(editor).toHaveText('原稿');
+    await editor.click();
+    await page.keyboard.press('End');
+    await page.keyboard.insertText('保留');
+    if (entry === '欢迎页') {
+      await page.locator('.tabbar-new').click();
+      await page.locator('.recent-page-secondary').click();
+    } else {
+      await page.keyboard.press(entry);
+    }
+    await expect(page.locator('.tabbar-tab')).toHaveCount(3);
+    await expect(page.locator('.recent-page')).toHaveCount(0);
+    const live = page.locator('.vditor-ir .vditor-reset');
+    await expect(live).toBeFocused();
+    await page.keyboard.insertText('临时稿');
+    await page.keyboard.press('Control+w');
+    const dialog = page.locator('.confirm-close-dialog');
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Control+n');
+    await expect(page.locator('.tabbar-tab')).toHaveCount(3);
+    await dialog.getByRole('button', { name: '取消' }).click();
+    await expect(live).toContainText('临时稿');
+    await page.keyboard.press('Control+w');
+    await dialog.getByRole('button', { name: '不保存' }).click();
+    await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+    await expect(page.locator('.tabbar-tab').first()).toHaveAttribute('aria-selected', 'true');
+    await expect(editor).toHaveText('原稿保留');
+    expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+  });
+}
+
+test('快捷新建会接收所见即所得最后输入，忽略组合输入、长按和修饰键变体', async ({ page }) => {
+  await openDocument(page, '证据', { editor: 'wysiwyg' });
+  const live = page.locator('.vditor-ir .vditor-reset');
+  await expect(live).toContainText('证据');
+  await live.locator('p').first().click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('补正');
+  await page.keyboard.press('Control+n');
+  await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+  await page.evaluate(() => {
+    for (const extra of [{ isComposing: true }, { repeat: true }, { shiftKey: true }, { altKey: true }]) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'N', ctrlKey: true, ...extra }));
+    }
+  });
+  await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+  await page.locator('.tabbar-tab').first().click();
+  await expect(live).toContainText('证据补正');
+  await expect(page.locator('[data-dirty]')).toHaveCount(1);
+});
+
+test('快捷新建的草稿保存再关闭时写入一次，并按普通文档选择标签', async ({ page }) => {
+  await openDocument(page, '原稿', { sibling: true, cleanSibling: true, siblingPath: '/synthetic/B.md' });
+  await expect(page.locator('.cm-content')).toHaveText('原稿');
+  await page.keyboard.press('Meta+n');
+  const draft = page.locator('.vditor-ir .vditor-reset');
+  await draft.click();
+  await page.keyboard.insertText('应保存的草稿');
+  await page.keyboard.press('Control+w');
+  await page.locator('.confirm-close-dialog').getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.locator('.tabbar-tab')).toHaveCount(2);
+  await expect(page.locator('.tabbar-tab').nth(1)).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('.cm-content')).toHaveText('副本原文');
+  const writes = await page.evaluate(() => JSON.parse(sessionStorage.getItem('writes') ?? '[]'));
+  expect(writes).toHaveLength(1);
+  expect(writes[0].content.trim()).toBe('应保存的草稿');
+});
+
+test('快捷新建在设置中不触发，关闭空草稿时保留来源标签后续的修改', async ({ page }) => {
+  await openDocument(page, '原稿', { sibling: true, cleanSibling: true, siblingPath: '/synthetic/B.md' });
+  const editor = page.locator('.cm-content');
+  await expect(editor).toHaveText('原稿');
+  await page.getByRole('button', { name: '设置' }).click();
+  await expect(page.locator('.settings-overlay')).toBeVisible();
+  await page.keyboard.press('Control+n');
+  const tabs = page.locator('.tabbar-tab');
+  await expect(tabs).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.settings-overlay')).toHaveCount(0);
+  await page.keyboard.press('Control+n');
+  await expect(tabs).toHaveCount(3);
+  await tabs.first().click();
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('新内容');
+  await tabs.last().click();
+  await expect(page.locator('.vditor-ir .vditor-reset')).toBeVisible();
+  await tabs.last().getByRole('button').click();
+  await expect(tabs).toHaveCount(2);
+  await expect(tabs.first()).toHaveAttribute('aria-selected', 'true');
+  await expect(editor).toHaveText('原稿新内容');
+  expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+});
+
+test('面板隔离：所见即所得加载失败仍可在源码编辑同一草稿，关闭异常预览保留修改', async ({ page }) => {
+  const visual = await blockPane(page, 'WysiwygEditorPane');
+  const word = await blockPane(page, 'WordPaperPreviewPane');
+  await openDocument(page, '需要保留的草稿', { untitled: true, dirty: true, editor: 'wysiwyg' });
+  const alert = page.locator('.pane-error');
+  await alert.getByRole('button', { name: '切换到源码模式' }).click();
+  expect(visual.attempts()).toBeGreaterThan(0);
+  const editor = page.locator('.cm-content');
+  await expect(editor).toHaveText('需要保留的草稿');
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.insertText('续写');
+  await page.getByRole('button', { name: 'Word 预览' }).click();
+  await alert.getByRole('button', { name: '关闭预览' }).click();
+  expect(word.attempts()).toBeGreaterThan(0);
+  await expect(alert).toHaveCount(0);
+  await expect(editor).toHaveText('需要保留的草稿续写');
+  await expect(page.locator('[data-dirty]')).toHaveCount(1);
+  expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+});
+
+for (const action of ['重试', '切换到源码模式']) {
+  test('面板隔离：编辑器自身在输入后立即抛错，' + action + '保留最后输入', async ({ page }) => {
+    // 代理仍执行原始 Vditor。测试在捕获阶段拦住这次 input，让 Vditor 的
+    // 回调尚未上报，同时触发一次保持到错误边界接管的渲染故障。
+    await page.route(/\/WysiwygEditorPane(?:-[\w-]+\.js|\.tsx)(?:\?.*)?$/, async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.has('original')) return route.continue();
+      url.searchParams.set('original', '1');
+      await route.fulfill({
+        contentType: 'text/javascript',
+        body: `import { WysiwygEditorPane as Original } from ${JSON.stringify(url.href)};
+          export function WysiwygEditorPane(props) {
+            if (document.body.hasAttribute('data-fail-editor')) throw Error('synthetic render fault');
+            return Original(props);
+          }`,
+      });
+    });
+    await openDocument(page, '甲稿', { editor: 'wysiwyg', sibling: true, cleanSibling: true, siblingPath: '/synthetic/B.md' });
+    const editor = page.locator('.vditor-ir .vditor-reset');
+    await expect(editor).toContainText('甲稿');
+    await editor.locator('p').first().click();
+    await page.keyboard.press('End');
+    await page.locator('.wysiwyg-editor-host').evaluate((node) => {
+      node.addEventListener('input', (event) => {
+        event.stopPropagation();
+        document.body.setAttribute('data-fail-editor', '');
+        window.dispatchEvent(new Event('folia-settings-changed'));
+      }, { once: true, capture: true });
+    });
+    await page.keyboard.insertText('最后输入');
+    const failure = page.locator('.pane-error');
+    await expect(failure).toBeVisible();
+    await page.evaluate(() => document.body.removeAttribute('data-fail-editor'));
+    await failure.getByRole('button', { name: action }).click();
+    await expect(action === '重试' ? editor : page.locator('.cm-content')).toContainText('甲稿最后输入');
+    await expect(page.locator('.tabbar-tab--active [data-dirty]')).toHaveCount(1);
+    await page.locator('.tabbar-tab').nth(1).click();
+    await expect(page.locator('.cm-content')).toHaveText('副本原文');
+    await expect(page.locator('.tabbar-tab--active [data-dirty]')).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+  });
+}
+
+test('面板隔离：表格原貌加载失败可用 Esc 退出，恢复后仍能查看表格', async ({ page }) => {
+  const viewer = await blockPane(page, 'HtmlTableViewerOverlay');
+  await openDocument(page, '<table><tr><th colspan="2">证据</th></tr><tr><td>甲</td><td>乙</td></tr></table>', { editor: 'wysiwyg' });
+  const table = page.locator('.wysiwyg-editor-pane table[data-folia-locked="table"]');
+  const view = page.getByRole('button', { name: '查看表格原貌' });
+  await table.hover();
+  await view.click();
+  const alert = page.getByRole('alertdialog');
+  await expect(alert.getByRole('button', { name: '关闭' })).toBeFocused();
+  await page.keyboard.press('Control+n');
+  await expect(page.locator('.tabbar-tab')).toHaveCount(1);
+  const retry = alert.getByRole('button', { name: '重试' });
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(alert.getByRole('button', { name: '关闭' })).toBeFocused();
+  await page.locator('.tabbar-new').focus();
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(alert).toHaveCount(0);
+  await expect(table).toContainText('证据');
+  viewer.recover();
+  await table.hover();
+  await view.click();
+  await expect(page.getByRole('dialog', { name: '查看表格原貌' })).toContainText('甲');
+  await expect(page.locator('[data-dirty]')).toHaveCount(0);
+});
+
+// 哈希分包和独立样式只存在于生产构建，开发入口直接跳过这两项。
+async function hasProductionManifest(page: Page) {
+  const response = await page.request.get('./build-manifest.json');
+  // 开发服务器会把未知路径回退到 index.html，须按内容类型判断。
+  if (!response.ok()) return false;
+  // 开发服务器会把未知路径回退到 index.html，按能否解析为 JSON 判断。
+  return response.json().then((value: unknown) => !!value && typeof value === 'object', () => false);
+}
+
+test('恢复生产分包：源码静态依赖失败时提示重新载入，载入后保留草稿', async ({ page }) => {
+  test.skip(!(await hasProductionManifest(page)), '仅生产构建适用');
+  const vendor = await blockPane(page, 'editor-ui-vendor');
+  await openDocument(page, '待验证源码', { dirty: true });
+  const alert = page.locator('.pane-error');
+  await expect(alert).toBeVisible();
+  expect(vendor.attempts()).toBeGreaterThan(0);
+  vendor.recover();
+  await alert.getByRole('button', { name: '重试' }).click();
+  const reload = alert.getByRole('button', { name: '重新载入窗口' });
+  await expect(reload).toBeVisible();
+  await expect(page.locator('.cm-content')).toHaveCount(0);
+  await reload.click();
+  await expect(page.locator('.cm-content')).toHaveText('待验证源码');
+  await expect(page.locator('[data-dirty]')).toHaveCount(1);
+  expect(await page.evaluate(() => sessionStorage.getItem('writes'))).toBeNull();
+});
+
+test('恢复生产分包：DOCX 样式再次加载后才显示预览', async ({ page }) => {
+  test.skip(!(await hasProductionManifest(page)), '仅生产构建适用');
+  let offline = true;
+  let attempts = 0;
+  await page.route(/\/DocxPreviewPane-[\w-]+\.css(?:\?.*)?$/, (route) => {
+    attempts++;
+    return offline ? route.abort('failed') : route.continue();
+  });
+  const docx = await Packer.toBuffer(new Document({ sections: [{ children: [new Paragraph('待恢复排版')] }] }));
+  await openDocument(page, '', { docx: Array.from(docx) });
+  const alert = page.locator('.pane-error');
+  await expect(alert).toBeVisible();
+  const count = attempts;
+  expect(count).toBeGreaterThan(0);
+  offline = false;
+  await alert.getByRole('button', { name: '重试' }).click();
+  const body = page.locator('.docx-preview-area .preview-content');
+  await expect(body).toContainText('待恢复排版');
+  await expect(body).toHaveCSS('padding-left', '40px');
+  expect(attempts).toBeGreaterThan(count);
+});
+
+test('恢复生产分包：重试时读不到构建清单也提供重新载入', async ({ page }) => {
+  test.skip(!(await hasProductionManifest(page)), '仅生产构建适用');
+  let manifestMissing = true;
+  await page.route('**/build-manifest.json', (route) => manifestMissing ? route.fulfill({ status: 404, body: '' }) : route.continue());
+  const source = await blockPane(page, 'EditorPane');
+  await openDocument(page, '清单缺失时保留');
+  const alert = page.locator('.pane-error');
+  await expect(alert).toBeVisible();
+  source.recover();
+  await alert.getByRole('button', { name: '重试' }).click();
+  await expect(alert.getByRole('button', { name: '重新载入窗口' })).toBeVisible();
+  await expect(page.locator('.pane-error')).toHaveCount(1);
+  manifestMissing = false;
+  await alert.getByRole('button', { name: '重试' }).click();
+  await expect(page.locator('.cm-content')).toHaveText('清单缺失时保留');
+  await expect(page.locator('[data-dirty]')).toHaveCount(0);
+});
+
 test('超过单标签阈值的未命名草稿在重新载入后保留正文与未保存状态', async ({ page }) => {
   const content = '草稿开头\n' + '法律文档段落\n'.repeat(40000) + '草稿末尾';
   await openDocument(page, content, { untitled: true, dirty: true });
