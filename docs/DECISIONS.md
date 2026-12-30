@@ -96,6 +96,10 @@
 - **验证边界:** 单测覆盖受控读取乱序、保存跨标签、编辑/关闭后拒绝旧快照、脱敏、上限、取消和失败（全量 Vitest 848/848）；隔离 Chromium 新增诊断 E2E 连续六轮通过并纳入 CI；布局与滚动恢复 60 项为 46 通过/14 失败，14 个失败与 main 独立基线逐项相同。原生 WKWebView/保存对话框未运行；用户原偶发报告的根因尚待日志取证，Issue #179 保持开放。
 - **归档说明:** 本条目由 maintainer 合并时从候选分支的独立文件 `docs/diagnostics-decision.md` 迁入，遵循项目「重要决策记录到 docs/DECISIONS.md」约定。
 
+### 2026-12-29 文本解码不允许静默丢失字节
+
+默认 TextDecoder 宽松替换非法字节，会将原始文件变成可编辑的替换字符；再次保存可损失原字节。严格按设置的 UTF-8/GBK/GB18030 解码，非法序列明确拒绝并指引选择合适编码。合法 U+FFFD 与已有编码保存语义不变。不自动检测编码，也不宣称能识别所有语法上合法但选错编码的文件。外部重载遇编码错误时，未更动的旧正文保留并进入现有冲突状态，用户可改设置后明确重载。避免用丢失数据的文本建立新磁盘基准。
+
 ### [DEC-146] - 2026-10-17 - 主窗口状态记忆：独立 window_state 模块持久化普通边界（Issue #178，PR #181）
 
 - **取舍：** 使用现有 Rust setup / 窗口事件 / 退出事件及一个独立 window_state 模块，避免为四个几何字段新增插件或扩展前端设置系统。只持久化 main 窗口的普通边界；全屏、最大化、最小化不覆盖普通边界，重启始终恢复普通窗口。
@@ -215,6 +219,8 @@
 2. **测试纳入 typecheck**：新增 `config/tsconfig.test.json`（strict + `types: ["vite/client", "node"]` + DOM.Iterable）,接入 `tsc -b` project references。测试文件从 app config 的 exclude 移到独立 project,`npm run typecheck` 现覆盖生产 + 测试 + 构建脚本三类。
 3. **修测试类型语义零改动**：24 文件 49 条逐条修——未使用 `React` 默认导入 12 处（`jsx: react-jsx` 本就不需要）;mock 泛型签名落后于现行 API（`downloadAppUpdate` 零参泛型 → 真实 `(update, onProgress?)` 签名）;props 漂移（`PreviewPane` 补必填 `tocIds`、`classifyHtmlTableBlocks` mock 补 `start/end`、`CustomThemePreset` 导入源改 `themePresets`、preset 字面量 `satisfies HtmlExportPreset`）;docx `rootKey` 为库 protected 字段,经 `as unknown as { rootKey: string }` 通道断言（与 formatter.test 既有 helper 同思路）;TS 控制流不追踪闭包赋值导致的 never 收窄,读取处显式 cast。**不改任何测试断言与意图**。
 4. **顺带产出**：`npm audit` 恢复可运行——根因为 hermes npm 自带 arborist 8.0.5 的 `edgesOut` 缺陷（`rm -rf node_modules && npm ci` 不能解,换 homebrew npm 规避,已记 ISS-204 备注）;audit 报 dompurify ≤3.4.12 双 XSS 公告,升级 3.4.3→3.4.14（sanitize 主防线依赖,全量回归）。
+
+**2026-12-29 安全审计续：** 采用相同的 reviewed 公告快照对原锁和候选离线比较，只先修复生产依赖的已核版本匹配；不因开发工具公告数量扩大产品依赖升级范围。DOCX 转换增加真实合成文档通过 Mammoth 与 DOMPurify 的兼容回归，保留现行清洗策略。实际版本匹配和验证见 TASKS 同名条目。
 
 **影响**：此后新增测试代码受 strict 约束;typecheck 时间增加一个 project（增量编译,可接受）;`as unknown` 双跳断言在测试内出现但均有注释说明通道原因。lint（`@typescript-eslint/no-unused-vars` 不豁免下划线前缀）与 strict 联动约束新增代码风格。
 

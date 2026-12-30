@@ -121,7 +121,7 @@ word/table-handler.ts 输出 docx Table；Markdown 管道表格使用专用 pars
 
 | 文件 | 职责 |
 |------|------|
-| `fileService.ts` | 封装打开、保存和另存为。取得目标路径后，在本窗口按路径串行准备图片和写入正文。取消选择或准备阶段失效时返回原文件对象 |
+| `fileService.ts` | 封装打开、保存和另存为。桌面文本严格按默认编码解码，非法字节停止装载并显示编码指引；不使用替换字符掩盖非法字节。取得目标路径后，在本窗口按路径串行准备图片和写入正文。取消选择或准备阶段失效时返回原文件对象 |
 | `sessionStore.ts` | 保存和读取各窗口的 v1 快照，按可恢复性控制大小。存储失败返回 false，由 `useSession` 通知状态栏 |
 | `fileWatchService.ts` | 订阅 Rust `watch_path` 监听层 emit 的 `watch:changed` / `watch:error` 事件，懒加载 Tauri event listener、解析载荷并分发给前端监听器；非 Tauri 运行时（浏览器 / 测试）自动 no-op（ISS-162） |
 | `tabWindowService.ts` | 多窗口 tear-off / merge-back 的 IPC 封装：`create_tab_window` / `update_tab_window_tabs` / `close_tab_window` invoke + `tab:tear-off` / `tab:merge-back` / `tab:drop-requested` / `session:full-sync` / `window:closed` 事件订阅；懒监听 + 幂等 + payload 校验 + 非 Tauri 短路（ISS-164 / DEC-102） |

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeWordPreviewTables } from './docxPreviewService';
+import { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun } from 'docx';
+import { convertDocxToHtml, normalizeWordPreviewTables } from './docxPreviewService';
 
 function compactHtml(html: string): string {
   return html.replace(/>\s+</g, '><').trim();
@@ -47,5 +48,36 @@ describe('normalizeWordPreviewTables', () => {
 
     expect(html).toContain('<thead><tr><th><strong>序号</strong></th><th><strong>证据名称</strong></th></tr></thead>');
     expect(html).toContain('<tbody><tr><td>1</td><td>付款记录</td></tr></tbody>');
+  });
+});
+
+
+describe('convertDocxToHtml real document compatibility', () => {
+  it('converts a synthesized DOCX with text and a table through Mammoth and DOMPurify', async () => {
+    const input = new Document({
+      sections: [{
+        children: [
+          new Paragraph({ children: [new TextRun({ text: '合成证据清单', bold: true })] }),
+          new Paragraph('普通正文 <script>不是可执行标签</script>'),
+          new Table({
+            rows: [
+              new TableRow({ children: [new TableCell({ children: [new Paragraph('序号')] }), new TableCell({ children: [new Paragraph('证据名称')] })] }),
+              new TableRow({ children: [new TableCell({ children: [new Paragraph('1')] }), new TableCell({ children: [new Paragraph('付款记录')] })] }),
+            ],
+          }),
+        ],
+      }],
+    });
+    const bytes = await Packer.toBuffer(input);
+    const arrayBuffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(arrayBuffer).set(bytes);
+    const html = await convertDocxToHtml(arrayBuffer);
+    const surface = document.createElement('div');
+    surface.innerHTML = html;
+    expect(surface.querySelector('strong')?.textContent).toBe('合成证据清单');
+    expect(surface.querySelectorAll('table tr')).toHaveLength(2);
+    expect(surface.querySelector('table')?.textContent).toContain('付款记录');
+    expect(surface.textContent).toContain('<script>不是可执行标签</script>');
+    expect(surface.querySelector('script')).toBeNull();
   });
 });
