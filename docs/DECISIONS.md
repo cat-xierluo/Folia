@@ -89,6 +89,10 @@
 - **两条 Gitee API 事实（备查）:** ① 附件 id 只在 `GET .../releases/{id}/attach_files` 返回，删除须走 `DELETE .../releases/{id}/attach_files/{attachment_id}`——`.../assets?name=...` 是无效路径（这正是当年 release.yml 里被 `|| true` 吞掉的 DELETE 失效、9 份同名清单越积越多的根因）；② `GET /releases/download/{tag}/{file}` 在目标 release 无同名资产时会回退到仓库内其它 release 的同名资产，故必须清掉全仓所有 release 的 `latest.json` 才能让端点真正 404。
 - **边界与遗留:** 已安装存量（0.6.4~0.8.2）内置的 Gitee 兜底端点无法由代码 PR 移除——唯一补救是服务端删除 Gitee `latest` release（id 769689）下 9 份陈旧 `latest.json` 使其 404，由 maintainer 手动执行（见 TASKS ISS-227 服务端清理小节）。更新完全依赖 GitHub 可达性，国内无代理用户需手动到 Releases 下载（README 与 issue 回复已提供指引）。
 
+### 2026-12-29 普通自动保存采用原始磁盘基线保护
+
+原先只有恢复快照或收到变更后 `autoSaveGuard=verify` 时才重新读盘。本轮正常「新打开文件→外部无通知修改→本地编辑」实测表明，自动重载开关均无法避免自动覆盖外部新稿。每次真正准备 dirty 文档自动写入时复用原字节核对，在同路径写入队列内且先于图片落盘；无法核对或不匹配时保留本地草稿并进入已有冲突提示。未修改手动明确覆盖契约。此时最多增加一次原生文档读盘（沿用既有 10 MiB metadata 预检），而非闲置每 800ms 轮询；读取和写入之间并非原子 CAS，未消除所有并发 IO 竞态。安全优先于可能增加的同步卷延迟。
+
 ### [DEC-147] - 2026-10-17 - Issue #179：异步回填绑定标签快照 + 有界内存本地诊断日志（PR #182）
 
 - **证据与取舍:** 合成 A 保存晚于 B 打开时，手动保存、autosave、另存为 3 条真实 session/reducer 回归在旧代码全部失败。回填采用 tab ID + 原 file 对象快照（`replaceFileIfUnchanged`），而不是返回时的 active tab；期间继续编辑则保守丢弃 UI 回填、保留 dirty 草稿，避免清除更新的内容。此保护不改变已经发出的磁盘写入，也不声称解决同一路径多请求的磁盘写入排序。
