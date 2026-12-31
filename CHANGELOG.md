@@ -6,6 +6,8 @@ All notable changes of this project will be documented in this file.
 
 ### Fixed
 
+- 未保存文档的关闭确认显示时，后续标签关闭或窗口关闭请求不再替换原确认，避免取消后无法再次关闭窗口或将标签的确认误用于整个窗口。
+
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
 
