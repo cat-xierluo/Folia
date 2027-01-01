@@ -6,6 +6,7 @@ All notable changes of this project will be documented in this file.
 
 ### Fixed
 
+- Word 导出保留美元金额中的货币符号，与 Markdown 阅读预览的数学标记判定一致；保留转义美元符号和真实行内公式。
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
 
