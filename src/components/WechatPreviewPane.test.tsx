@@ -256,7 +256,7 @@ describe('WechatPreviewPane', () => {
     expect(clipboardItemPayloads[0]['text/html'].type).toBe('text/html');
     expect(clipboardItemPayloads[0]['text/plain'].type).toBe('text/plain');
     await expect(clipboardItemPayloads[0]['text/html'].text()).resolves.toContain('<!doctype html>');
-    await expect(clipboardItemPayloads[0]['text/plain'].text()).resolves.toBe('标题 正文');
+    await expect(clipboardItemPayloads[0]['text/plain'].text()).resolves.toBe('标题\n正文');
     expect(host.textContent).toContain('已复制富文本');
   });
 
@@ -274,7 +274,7 @@ describe('WechatPreviewPane', () => {
       await flushPromises();
     });
 
-    expect(writeText).toHaveBeenCalledWith('标题 正文');
+    expect(writeText).toHaveBeenCalledWith('标题\n正文');
     expect(host.textContent).toContain('已复制纯文本');
   });
 
