@@ -2,6 +2,7 @@ import type { ParsedTextPart, PresetConfig } from './types';
 import { TextRun, AlignmentType, ExternalHyperlink } from 'docx';
 import type { IRunOptions, ParagraphChild } from 'docx';
 import { getMarkdownStyle, getStyle, mergeFont as mergeStyleFont } from './style-mapping';
+import { isAllowedExternalUrl } from '../urlOpener';
 
 type MutableRunOptions = {
   -readonly [K in keyof IRunOptions]: IRunOptions[K];
@@ -310,7 +311,7 @@ export function createFormattedRuns(
       runOptions.color = mc.color;
     }
 
-    if (part.formats.link) {
+    if (part.formats.link && isAllowedExternalUrl(part.formats.link)) {
       return new ExternalHyperlink({
         link: part.formats.link,
         children: [

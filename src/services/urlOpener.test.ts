@@ -38,6 +38,44 @@ describe('openExternalUrl', () => {
     expect(openUrlMock).not.toHaveBeenCalled();
   });
 
+  it('非白名单协议一律拒绝，不调用 opener', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
+    vi.doMock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
+
+    const { openExternalUrl } = await import('./urlOpener');
+    for (const url of ['javascript:alert(1)', 'data:text/html,x', 'file:///etc/passwd', 'vbscript:x', '//evil.example.com', './other.md', '#锚点']) {
+      await openExternalUrl(url);
+    }
+    expect(openUrlMock).not.toHaveBeenCalled();
+  });
+
+  it('白名单协议放行（https/http/mailto/tel）', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
+    vi.doMock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
+
+    const { openExternalUrl, isAllowedExternalUrl } = await import('./urlOpener');
+    for (const url of ['https://example.com', 'http://example.com', 'mailto:a@example.com', 'tel:+8613800000000']) {
+      expect(isAllowedExternalUrl(url)).toBe(true);
+      await openExternalUrl(url);
+    }
+    expect(openUrlMock).toHaveBeenCalledTimes(4);
+    expect(isAllowedExternalUrl('https:///no-host')).toBe(false);
+  });
+
+  it('链接分类：锚点/相对文档/外部/拦截', async () => {
+    const { classifyDocumentLink, resolveRelativeDocumentPath } = await import('./urlOpener');
+    expect(classifyDocumentLink('#标题')).toBe('anchor');
+    expect(classifyDocumentLink('./other.md')).toBe('relative-document');
+    expect(classifyDocumentLink('../案卷/证据.markdown#页码')).toBe('relative-document');
+    expect(classifyDocumentLink('https://example.com')).toBe('external');
+    expect(classifyDocumentLink('javascript:alert(1)')).toBe('blocked');
+    expect(classifyDocumentLink('//evil.example.com/x.md')).toBe('blocked');
+    expect(classifyDocumentLink('./image.png')).toBe('blocked');
+    expect(resolveRelativeDocumentPath('../证据.md', '/home/user/案卷/起诉状.md')).toBe('/home/user/证据.md');
+    expect(resolveRelativeDocumentPath('./附件%20一.md#x', '/home/user/案卷/起诉状.md')).toBe('/home/user/案卷/附件 一.md');
+    expect(resolveRelativeDocumentPath('./other.md', undefined)).toBeNull();
+  });
+
   it('空 / 非法 url 直接跳过', async () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
     vi.doMock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));

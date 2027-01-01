@@ -8,7 +8,8 @@ import { resolvePreviewFontFamily, resolvePreviewHeadingFontFamily, resolvePrevi
 import { VDITOR_PREVIEW_I18N } from '../services/vditorPreviewConfig';
 import { createHtmlReadingPreviewHtml } from '../services/htmlReadingPreviewService';
 import { resolveLocalImages } from '../services/localImageResolver';
-import { openExternalUrl } from '../services/urlOpener';
+import { classifyDocumentLink, openExternalUrl, resolveRelativeDocumentPath } from '../services/urlOpener';
+import { diagnosticLog } from '../services/diagnosticLog';
 import { prepareMarkdownForVditorPreview } from '../services/markdownSvgPreviewService';
 import { CJK_STRONG_PREVIEW_RENDERERS } from '../services/cjkStrongCompatibility';
 
@@ -18,9 +19,11 @@ type PreviewPaneProps = {
   wideTables?: boolean;
   renderMode?: 'markdown' | 'html';
   filePath?: string;
+  /** 相对 Markdown 链接的应用内打开回调（外壳接线后启用；未接线时拦截不送系统）。 */
+  onOpenRelativeDocument?: (path: string) => void;
 };
 
-export function PreviewPane({ source, tocIds, wideTables = false, renderMode = 'markdown', filePath }: PreviewPaneProps) {
+export function PreviewPane({ source, tocIds, wideTables = false, renderMode = 'markdown', filePath, onOpenRelativeDocument }: PreviewPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const localMediaWarning = useLocalMediaWarning(containerRef, filePath);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -129,12 +132,30 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
       const href = anchor.getAttribute('href');
       if (!href) return;
       e.preventDefault();
-      void openExternalUrl(href);
+      const kind = classifyDocumentLink(href);
+      if (kind === 'anchor') {
+        // 页内锚点：滚动到目标标题，不送系统 opener。
+        let id = href.slice(1);
+        try { id = decodeURIComponent(id); } catch { /* 保留原始 id */ }
+        [...(shell?.querySelectorAll('[id]') ?? [])].find((el) => el.id === id)?.scrollIntoView({ block: 'start' });
+        return;
+      }
+      if (kind === 'relative-document') {
+        const resolved = resolveRelativeDocumentPath(href, filePath);
+        if (resolved && onOpenRelativeDocument) onOpenRelativeDocument(resolved);
+        else diagnosticLog.record('link-blocked');
+        return;
+      }
+      if (kind === 'blocked') {
+        diagnosticLog.record('link-blocked');
+        return;
+      }
+      void openExternalUrl(href).catch(() => { /* 已记诊断，不抛 unhandled rejection */ });
     }
 
     shell.addEventListener('click', handleClick);
     return () => shell.removeEventListener('click', handleClick);
-  }, []);
+  }, [filePath, onOpenRelativeDocument]);
 
   return (
     <div

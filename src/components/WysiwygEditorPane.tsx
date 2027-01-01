@@ -1,5 +1,4 @@
 import { useLocalMediaWarning } from '../hooks/useLocalMediaWarning';
-import { diagnosticLog } from '../services/diagnosticLog';
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import { MediaPlaceholder } from './MediaPlaceholder';
@@ -19,7 +18,8 @@ import {
   retryRemoteImageByUrl,
   watchRemoteImages,
 } from '../services/remoteImageLoadService';
-import { openExternalUrl } from '../services/urlOpener';
+import { classifyDocumentLink, openExternalUrl, resolveRelativeDocumentPath } from '../services/urlOpener';
+import { diagnosticLog } from '../services/diagnosticLog';
 import { repairSplitWrapperHtmlIrPreviews, repairSvgIrPreviewsFromMarkdown, sanitizeVditorIrHtml } from '../services/vditorIrSanitizeService';
 import { useImageAssetStore } from '../context/useImageAssetStore';
 import {
@@ -43,6 +43,8 @@ type WysiwygEditorPaneProps = {
   /** ISS-228：编辑器就绪时上报撤销/重做 API，卸载/销毁时上报 null。
    *  外壳（AppLayout → Toolbar）据此启用工具栏撤销/重做按钮。 */
   onHistoryApiChange?: (api: EditorHistoryApi | null) => void;
+  /** 相对 Markdown 链接的应用内打开回调（外壳接线后启用；未接线时拦截不送系统）。 */
+  onOpenRelativeDocument?: (path: string) => void;
 };
 
 /** ISS-228：Vditor 3.11 的统一 Undo 类（undo/redo/栈）未随 dist 分发类型
@@ -658,7 +660,7 @@ function rerenderAsyncCodeBlocks(editor: import('vditor').default): void {
   }
 }
 
-export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef, onViewComplexTable, filePath, documentId, onHistoryApiChange }: WysiwygEditorPaneProps) {
+export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef, onViewComplexTable, filePath, documentId, onHistoryApiChange, onOpenRelativeDocument }: WysiwygEditorPaneProps) {
   const settings = useSettings();
   const t = useCallback(
     (key: Parameters<typeof translate>[1]) => translate(settings.locale, key),
@@ -681,6 +683,8 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
   const applyingExternalValue = useRef(false);
   const externalValueEpoch = useRef(0);
   const latestSource = useRef(source);
+  const onOpenRelativeDocumentRef = useRef(onOpenRelativeDocument);
+  useEffect(() => { onOpenRelativeDocumentRef.current = onOpenRelativeDocument; }, [onOpenRelativeDocument]);
   const collapseTimerRef = useRef<number | null>(null);
   // ISS-106：setupHeadingExpandGuard 返回的 disconnect 函数；init effect
   // cleanup 调用。用 ref 而非局部变量：Vditor 在 .then 异步初始化，组件可能
@@ -1157,7 +1161,25 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
         link: {
           click(element: Element) {
             const url = element.getAttribute('href') ?? element.textContent ?? '';
-            if (url) void openExternalUrl(url);
+            if (!url) return;
+            const kind = classifyDocumentLink(url);
+            if (kind === 'anchor') {
+              let id = url.slice(1);
+              try { id = decodeURIComponent(id); } catch { /* 保留原始 id */ }
+              [...(hostRef.current?.querySelectorAll('[id]') ?? [])].find((el) => el.id === id)?.scrollIntoView({ block: 'start' });
+              return;
+            }
+            if (kind === 'relative-document') {
+              const resolved = resolveRelativeDocumentPath(url, filePath);
+              if (resolved && onOpenRelativeDocumentRef.current) onOpenRelativeDocumentRef.current(resolved);
+              else diagnosticLog.record('link-blocked');
+              return;
+            }
+            if (kind === 'blocked') {
+              diagnosticLog.record('link-blocked');
+              return;
+            }
+            void openExternalUrl(url).catch(() => { /* 已记诊断，不抛 unhandled rejection */ });
           },
         },
         preview: {
