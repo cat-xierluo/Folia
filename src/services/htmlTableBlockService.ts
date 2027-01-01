@@ -83,13 +83,22 @@ function findHtmlCommentRanges(source: string): SourceRange[] {
   return ranges;
 }
 
-function findRawTextElementRanges(source: string): SourceRange[] {
+function findRawTextElementRanges(source: string, inlineCode: SourceRange[]): SourceRange[] {
   const ranges: SourceRange[] = [];
   let cursor = 0;
+  let inlineIndex = 0;
 
   while (cursor < source.length) {
     const tagStart = source.indexOf('<', cursor);
     if (tagStart === -1) break;
+
+    // A literal template/style/etc. example is not an opening HTML tag.
+    // Otherwise a real table between two such code examples can be hidden.
+    inlineIndex = rangeIndexAt(inlineCode, tagStart, inlineIndex);
+    if (isInRange(inlineCode[inlineIndex], tagStart)) {
+      cursor = inlineCode[inlineIndex].end;
+      continue;
+    }
 
     const tag = parseTagAt(source, tagStart);
     if (!tag) {
@@ -149,19 +158,22 @@ function mergeRanges(ranges: SourceRange[]): SourceRange[] {
 
 function findIgnoredRanges(source: string): SourceRange[] {
   const indentedCode: SourceRange[] = [];
+  const inlineCode: SourceRange[] = [];
   parseCommonmarkSource(source).iterate({
     enter(node) {
-      if (node.name === 'CodeBlock') {
-        indentedCode.push({ start: node.from, end: node.to });
+      if (node.name === 'CodeBlock' || node.name === 'InlineCode') {
+        const ranges = node.name === 'CodeBlock' ? indentedCode : inlineCode;
+        ranges.push({ start: node.from, end: node.to });
         return false;
       }
     },
   });
   return mergeRanges([
     ...indentedCode,
+    ...inlineCode,
     ...findFencedCodeRanges(source),
     ...findHtmlCommentRanges(source),
-    ...findRawTextElementRanges(source),
+    ...findRawTextElementRanges(source, inlineCode),
   ]);
 }
 

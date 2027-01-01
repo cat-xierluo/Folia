@@ -7,6 +7,7 @@ All notable changes of this project will be documented in this file.
 ### Fixed
 
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
+- 识别行内代码中的 HTML 表格示例为字面内容；Word 导出不再误生成表格，也不会因字面 template 标签吞掉真实表格。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
 
 ## [0.8.9] - 2026-12-30

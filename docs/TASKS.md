@@ -56,6 +56,14 @@
 - **实际产物** 共九项资产，无 MSI；逐一下载、核对字节数与 GitHub SHA-256；Apple Silicon 和 Intel DMG 只读隐藏挂载核对实际应用版本均为 0.8.9、架构分别为 arm64 和 x86_64，Windows x64 NSIS 安装包的文件及产品版本均为 0.8.9，两份 updater `.app` 版本均正确。三平台包使用 v0.8.8 的 updater 公钥通过标准 minisign 验签，分别篡改一字节的反例均失败；清单三个平台 URL 与签名对应正确。公开后匿名 `releases/latest` 返回 v0.8.9，公共 `latest.json` 与完整已验副本逐字节一致，九项地址的匿名 HEAD 最终 HTTP 200。
 - **未实测（NOT_VERIFIED）** macOS/Windows 原生 WebView 播放、原生系统快捷键分发、真实 v0.8.8 应用内更新下载安装及重启链路、Windows 实机界面。macOS Apple Silicon app 为 ad-hoc 签名，Intel app 未签名，两者尚未 Apple 公证。Actions 额度仍为 UNKNOWN。
 
+### HTML 表格字面代码与真实数据边界（2027-01-02）
+
+- **范围与复现：** 基准主干生产 Word 导出将反引号内 table 示例错误输出为真实表格，并把周围正文拆散；示例后另有实际表格时错误生成两个表。两段字面的 template 标签之间的真实表格则被误输出为普通 HTML 文本。
+- [x] **候选：** 共享定位器仅识别现有语法树确认的行内代码范围，排除其中的表格与原始文本开放标签；保留真实表格的原始范围、顺序、分类和替换操作。多反引号、LF/CRLF 多行、转义及未闭合反引号均以 Lute 对照验证定位行为。
+- [x] **专项验证：** 初始 9 失败 / 2 通过，候选新增 11/11；既有共享定位、文档模式和 Word XML 合计 36/36。合成单行代码导出保留字面标签及原预设行内代码字体；真实表格保持独立。
+- [x] **云端验收：** 基准 `105a6b07eb76fc8fbee418702f4cdb0327c633e8`；锁定依赖安装、类型检查、91 文件 / 1224 单测、lint、生产构建（最大 JS chunk 372.74 kB）、真实 Chromium 151 完整布局 E2E 58/58。合成三种文档分别从所见即所得及源码入口实际导出 DOCX，6/6 区分字面内容与真实表格，源文档未写入，原生保存 IPC 模拟。隔离 Linux x86_64 Rust 1.101.0 与经核验的 GTK/WebKit 依赖，`cargo check --locked --offline --target x86_64-unknown-linux-gnu` 通过（2m19s，4 项既有警告）。
+- [ ] **收口：** 候选待 PR 与托管 CI；原生 WebView、系统保存对话框和 Word/WPS 视觉排版未实测。不自动合并或发布。
+
 ### 面板异常隔离复审（2026-12-29）
 
 - **来源** [PR #235](https://github.com/cat-xierluo/Folia/pull/235) 首轮三位独立审查者要求在合并前补测和修正异常恢复的边界。
