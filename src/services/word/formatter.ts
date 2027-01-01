@@ -47,34 +47,41 @@ export function parseAlignment(
   return map[align] ?? AlignmentType.LEFT;
 }
 
-/** Convert ASCII straight quotes to Chinese curly quotes via state machine. */
-export function convertQuotesToChinese(text: string): string {
+/** Keep quote pairing across eligible prose runs in the same paragraph. */
+function createChineseQuoteConverter(): (text: string) => string {
   let doubleState: 'open' | 'close' = 'close';
   let singleState: 'open' | 'close' = 'close';
 
-  let out = '';
-  for (const ch of text) {
-    if (ch === '"') {
-      if (doubleState === 'close') {
-        out += '“'; // "
-        doubleState = 'open';
+  return (text) => {
+    let out = '';
+    for (const ch of text) {
+      if (ch === '"') {
+        if (doubleState === 'close') {
+          out += '“';
+          doubleState = 'open';
+        } else {
+          out += '”';
+          doubleState = 'close';
+        }
+      } else if (ch === "'") {
+        if (singleState === 'close') {
+          out += '‘';
+          singleState = 'open';
+        } else {
+          out += '’';
+          singleState = 'close';
+        }
       } else {
-        out += '”'; // "
-        doubleState = 'close';
+        out += ch;
       }
-    } else if (ch === "'") {
-      if (singleState === 'close') {
-        out += '‘'; // '
-        singleState = 'open';
-      } else {
-        out += '’'; // '
-        singleState = 'close';
-      }
-    } else {
-      out += ch;
     }
-  }
-  return out;
+    return out;
+  };
+}
+
+/** Convert a standalone prose string using the same quote pairing rule. */
+export function convertQuotesToChinese(text: string): string {
+  return createChineseQuoteConverter()(text);
 }
 
 /** Parse inline Markdown formatting into typed text parts, processed left-to-right. */
@@ -173,14 +180,18 @@ export function createFormattedRuns(
   config: PresetConfig,
   options?: FormattedRunOptions,
 ): ParagraphChild[] {
-  let processed = text;
-  if (config.quotes.convert_to_chinese) {
-    processed = convertQuotesToChinese(processed);
-  }
-
-  const parts = parseFormattedText(processed);
+  // Parse the original source first: code, formula text and link targets
+  // carry literal values, not prose typography. Only displayed prose enters
+  // the shared quote pairing state.
+  const parts = parseFormattedText(text);
+  const convertQuotes = config.quotes.convert_to_chinese
+    ? createChineseQuoteConverter()
+    : (value: string) => value;
 
   return parts.map((part) => {
+    const runText = part.formats.code || part.formats.math
+      ? part.text
+      : convertQuotes(part.text);
     let font = config.fonts.default;
     let fontSize = font.size;
     let color = font.color;
@@ -226,7 +237,7 @@ export function createFormattedRuns(
     }
 
     const runOptions: MutableRunOptions = {
-      text: part.text,
+      text: runText,
       font: {
         eastAsia: font.name,
         ascii: font.ascii,

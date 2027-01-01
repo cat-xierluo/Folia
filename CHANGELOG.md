@@ -6,6 +6,7 @@ All notable changes of this project will be documented in this file.
 
 ### Fixed
 
+- Word 导出仅对可见普通文字应用中文引号排版，保留行内代码、公式原文、超链接实际目标和 HTML 表格代码单元格中的字面引号。
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
 

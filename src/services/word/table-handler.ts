@@ -433,7 +433,7 @@ function textRun(
   format: HtmlRunFormat,
 ): TextRun {
   const fontCfg = isHeader ? config.table.header_font : config.table.body_font;
-  const runText = config.quotes.convert_to_chinese ? convertQuotesToChinese(text) : text;
+  const runText = config.quotes.convert_to_chinese && !format.code ? convertQuotesToChinese(text) : text;
   const options: MutableRunOptions = {
     text: runText,
     font: { eastAsia: fontCfg.name, ascii: fontCfg.ascii },
