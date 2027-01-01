@@ -6,6 +6,7 @@ All notable changes of this project will be documented in this file.
 
 ### Fixed
 
+- 修复所见即所得编辑器段首简单粗体/斜体在按 Home 后可能落入隐藏标记，造成组合输入字符错位或重复；保留可见标记的主动编辑。
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
 
