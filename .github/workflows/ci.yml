@@ -35,14 +35,14 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        # 保留 npm install 和显式安装 Linux 绑定的跨平台兼容方式。
-        # 在安装前从 lockfile 捕获版本；安装后核对版本并实际加载原生模块。
+        # 仅按 lockfile 安装（含可选 Linux 绑定），不二次解析依赖。
+        # 安装前捕获版本；安装后核对 lockfile 并实际加载原生模块。
         run: |
           node --test scripts/ci-native-bindings.test.mjs
           bindings=$(node scripts/ci-native-bindings.mjs specs)
           mapfile -t binding_specs <<< "$bindings"
-          npm install --include=optional --no-audit --no-fund
-          npm install --no-save --no-audit --no-fund "${binding_specs[@]}"
+          npm ci --include=optional --no-audit --no-fund
+          git diff --exit-code -- package.json package-lock.json
           node scripts/ci-native-bindings.mjs verify "${binding_specs[@]}"
 
       - name: Typecheck
@@ -81,8 +81,8 @@ jobs:
           node --test scripts/ci-native-bindings.test.mjs
           bindings=$(node scripts/ci-native-bindings.mjs specs)
           mapfile -t binding_specs <<< "$bindings"
-          npm install --include=optional --no-audit --no-fund
-          npm install --no-save --no-audit --no-fund "${binding_specs[@]}"
+          npm ci --include=optional --no-audit --no-fund
+          git diff --exit-code -- package.json package-lock.json
           node scripts/ci-native-bindings.mjs verify "${binding_specs[@]}"
 
       - name: Install Playwright browsers
