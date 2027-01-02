@@ -1806,6 +1806,43 @@ test('独立窗口未通知关闭时下次启动回收副本，后续重启不�
   await expect(page.locator('.tabbar-tab')).toHaveCount(2);
 });
 
+test('窗口关闭确认显示时再次按关闭快捷键，取消后仍可重新关闭窗口', async ({ page }) => {
+  await openDocument(page, '保留草稿', { untitled: true, dirty: true });
+  await expect(page.locator('.cm-content')).toHaveText('保留草稿');
+  const requestClose = () => page.evaluate(() => window.dispatchEvent(new CustomEvent('synthetic-event', {
+    detail: { event: 'request:confirm-close', payload: { label: 'main' } },
+  })));
+  const dialog = page.locator('.confirm-close-dialog');
+  await requestClose();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Control+w');
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.cm-content')).toHaveText('保留草稿');
+  expect(await page.evaluate(() => sessionStorage.getItem('closeConfirmed'))).toBeNull();
+
+  await requestClose();
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: '不保存' }).click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('closeConfirmed'))).toBe('1');
+});
+
+test('标签关闭确认显示时收到原生关窗请求，不把放弃标签改成放弃整个窗口', async ({ page }) => {
+  await openDocument(page, '只关闭此标签', { untitled: true, dirty: true, sibling: true });
+  await expect(page.locator('.cm-content')).toHaveText('只关闭此标签');
+  const dialog = page.locator('.confirm-close-dialog');
+  await page.keyboard.press('Control+w');
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('synthetic-event', {
+    detail: { event: 'request:confirm-close', payload: { label: 'main' } },
+  })));
+  await dialog.getByRole('button', { name: '不保存' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.tabbar-tab')).toHaveCount(1);
+  await expect(page.locator('.cm-content')).toHaveText('副本原文');
+  expect(await page.evaluate(() => sessionStorage.getItem('closeConfirmed'))).toBeNull();
+});
+
 test('窗口关闭明确放弃未命名草稿后，退出事件不会把它重新写回', async ({ page }) => {
   await openDocument(page, '仅本次可见', { untitled: true, dirty: true });
   await expect(page.locator('.cm-content')).toContainText('仅本次可见');
