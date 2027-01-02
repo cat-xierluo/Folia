@@ -359,13 +359,23 @@ export function AppLayout() {
     fileName: string;
     resolve: (result: ConfirmCloseResult) => void;
   } | null>(null);
-  // Issue #68：把原来的同步 window.confirm 升级为异步三选项对话框。
-  // 返回 Promise，resolve 回调暂存到 pendingClose state，由 ConfirmCloseDialog
-  // 的按钮兑现。这样 closeTab / 退出循环可以 await 它。
+  // 同一时刻只允许一个关闭确认。快捷键和原生关窗事件可能先于 React
+  // 下一次渲染到达；用同步 ref 拒绝后来的请求，不能替换原 Promise。
+  const pendingCloseRef = useRef<typeof pendingClose>(null);
   const confirmCloseDirty = useCallback((fileName: string) => {
+    if (pendingCloseRef.current) return Promise.resolve<ConfirmCloseResult>('cancel');
     return new Promise<ConfirmCloseResult>((resolve) => {
-      setPendingClose({ fileName, resolve });
+      const request = { fileName, resolve };
+      pendingCloseRef.current = request;
+      setPendingClose(request);
     });
+  }, []);
+  const resolveClose = useCallback((request: NonNullable<typeof pendingClose>, result: ConfirmCloseResult) => {
+    // 过期按钮/事件不得兑现新的请求。
+    if (pendingCloseRef.current !== request) return;
+    pendingCloseRef.current = null;
+    setPendingClose(null);
+    request.resolve(result);
   }, []);
   const windowLabel = useMemo(() => detectCurrentWindowLabel(), []);
   const isTearOffSupported = useMemo(
@@ -1979,10 +1989,7 @@ export function AppLayout() {
       {pendingClose && (
         <ConfirmCloseDialog
           fileName={pendingClose.fileName}
-          onResolve={(result) => {
-            pendingClose.resolve(result);
-            setPendingClose(null);
-          }}
+          onResolve={(result) => resolveClose(pendingClose, result)}
         />
       )}
     </div>

@@ -6,6 +6,8 @@ All notable changes of this project will be documented in this file.
 
 ### Fixed
 
+- 未保存文档的关闭确认显示时，后续标签关闭或窗口关闭请求不再替换原确认，避免取消后无法再次关闭窗口或将标签的确认误用于整个窗口。
+
 - 更新 Linux/BSD opener 所用的 D-Bus 依赖锁定版本，纳入上游已发布的维护修复，保留现有平台依赖关系。
 - Word 导出保留美元金额中的货币符号，与 Markdown 阅读预览的数学标记判定一致；保留转义美元符号和真实行内公式。
 - Word 导出仅对可见普通文字应用中文引号排版，保留行内代码、公式原文、超链接实际目标和 HTML 表格代码单元格中的字面引号。
