@@ -39,7 +39,7 @@ jobs:
           test "$(git rev-list -n1 "refs/tags/$RELEASE_TAG")" = "$EXPECTED_COMMIT"
           test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
