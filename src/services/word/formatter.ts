@@ -120,9 +120,21 @@ export function parseFormattedText(text: string): ParsedTextPart[] {
       /~~(?<body>.+?)~~/,
       (m) => ({ text: m.groups!.body, formats: { strikethrough: true } }),
     ],
-    // math
+    // An escaped dollar is literal text, never the start of math. An odd
+    // backslash run escapes it; preceding pairs represent literal slashes.
     [
-      /\$(?<body>.+?)\$/,
+      /(?<!\\)(?<slashes>(?:\\\\)*\\)\$/,
+      (m) => ({ text: '\\'.repeat((m.groups!.slashes.length - 1) / 2) + '$', formats: {} }),
+    ],
+    [
+      /(?<!\\)(?<slashes>(?:\\\\)+)(?=\$)/,
+      (m) => ({ text: '\\'.repeat(m.groups!.slashes.length / 2), formats: {} }),
+    ],
+    // Match Lute's ASCII-digit boundary rule on both markers: $100 and
+    // $200 are monetary amounts, not math. Escaped dollars inside a
+    // formula belong to the expression rather than closing it.
+    [
+      /\$(?![0-9])(?<body>(?:\\[^\r\n]|[^\\\r\n])+?)\$(?![0-9])/,
       (m) => ({ text: m.groups!.body, formats: { math: true } }),
     ],
     // underline HTML
