@@ -8,6 +8,7 @@ All notable changes of this project will be documented in this file.
 
 - 更新 Linux/BSD opener 所用的 D-Bus 依赖锁定版本，纳入上游已发布的维护修复，保留现有平台依赖关系。
 - Word 导出保留美元金额中的货币符号，与 Markdown 阅读预览的数学标记判定一致；保留转义美元符号和真实行内公式。
+- Word 导出仅对可见普通文字应用中文引号排版，保留行内代码、公式原文、超链接实际目标和 HTML 表格代码单元格中的字面引号。
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
 - 识别行内代码中的 HTML 表格示例为字面内容；Word 导出不再误生成表格，也不会因字面 template 标签吞掉真实表格。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
