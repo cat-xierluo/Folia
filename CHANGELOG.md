@@ -6,6 +6,7 @@ All notable changes of this project will be documented in this file.
 
 ### Fixed
 
+- 文档保存和 DOCX 导出的原子替换使用与目标名称长度无关的同目录临时文件名，保留合法长文件名。
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
 

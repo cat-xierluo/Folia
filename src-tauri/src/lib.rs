@@ -3,7 +3,7 @@ mod window_state;
 use std::{
   borrow::Cow,
   collections::{HashMap, HashSet},
-  io::Read,
+  io::{Read, Write},
   path::{Path, PathBuf},
   sync::{Arc, Mutex},
   time::Instant,
@@ -272,12 +272,69 @@ fn read_opened_document(path: String) -> Result<tauri::ipc::Response, String> {
   Ok(tauri::ipc::Response::new(read_opened_document_bytes(&path)?))
 }
 
+/// 原子替换写入：同目录独占创建临时文件，写完 fsync 后 rename 覆盖目标。
+/// 自动保存频繁触发，原地截断写入在崩溃/断电时会把原文停留在半写状态；
+/// rename 前原文始终完整，失败只清理本次临时文件、不动原文。
+/// 调用方传入的 target 已由 resolve_allowed_write_target 解析为真实路径，
+/// 因此符号链接本身不会被替换成普通文件，链接语义保留。
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+  let parent = target.parent().ok_or_else(|| {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, "target parent directory is missing")
+  })?;
+  target.file_name().ok_or_else(|| {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, "target file name is missing")
+  })?;
+  // 已有文件保留原权限；新文件用默认权限。
+  let existing_permissions = std::fs::metadata(target).ok().map(|m| m.permissions());
+
+  let (temporary, mut file) = loop {
+    // 临时文件名的长度独立于合法目标名称，避免长文件名加后缀超出
+    // 文件系统的单个路径分量上限。仍由同目录 create_new 独占创建。
+    let name = format!(
+      ".folia-tmp-{}-{}",
+      std::process::id(),
+      NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    );
+    let temporary = parent.join(name);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary) {
+      Ok(file) => break (temporary, file),
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(error) => return Err(error),
+    }
+  };
+
+  let result = (|| {
+    file.write_all(bytes)?;
+    if let Some(permissions) = &existing_permissions {
+      file.set_permissions(permissions.clone())?;
+    }
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, target)?;
+    // 目录项落盘（Unix）：rename 后 fsync 父目录，断电不丢新文件。
+    #[cfg(unix)]
+    {
+      if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+      }
+    }
+    Ok::<(), std::io::Error>(())
+  })();
+  if result.is_err() {
+    let _ = std::fs::remove_file(&temporary);
+  }
+  result
+}
+
 #[tauri::command]
 fn write_opened_document(path: String, content: String) -> Result<(), String> {
   let path = PathBuf::from(path);
   let target = validate_writable_document(&path)?;
 
-  std::fs::write(&target, content).map_err(|error| format!("failed to write document: {error}"))
+  atomic_write_bytes(&target, content.as_bytes()).map_err(|error| format!("failed to write document: {error}"))
 }
 
 /// 校验「可写文档」目标路径：绝对路径 + 可写扩展名白名单 + denied-root 黑名单。
@@ -393,7 +450,7 @@ fn write_export_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
   if !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("docx")) {
     return Err("unsupported export extension for resolved document".into());
   }
-  std::fs::write(&target, bytes).map_err(|error| format!("failed to write export: {error}"))
+  atomic_write_bytes(&target, bytes).map_err(|error| format!("failed to write export: {error}"))
 }
 
 /// 解码 `x-folia-export-path` header（前端 `encodeURIComponent` 的逆）。
@@ -1980,6 +2037,133 @@ mod tests {
 
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "<h1>after</h1>");
     let _ = std::fs::remove_file(path);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn atomic_write_preserves_permissions_and_leaves_no_temporary() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_path("atomic-write-permissions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("note.md");
+    std::fs::write(&path, b"before").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    write_opened_document(path.to_string_lossy().into_owned(), "after".into()).unwrap();
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"after");
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+    let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap()
+      .filter_map(|entry| entry.ok())
+      .filter(|entry| entry.file_name().to_string_lossy().contains("folia-tmp"))
+      .collect();
+    assert!(leftovers.is_empty(), "temporary file must be renamed away, not left behind");
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn atomic_write_through_symlink_replaces_target_not_link() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_path("atomic-write-symlink");
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("real.md");
+    std::fs::write(&target, b"before").unwrap();
+    let link = dir.join("alias.md");
+    symlink(&target, &link).unwrap();
+
+    write_opened_document(link.to_string_lossy().into_owned(), "after".into()).unwrap();
+
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "link itself must stay a symlink");
+    assert_eq!(std::fs::read(&target).unwrap(), b"after");
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn atomic_write_failure_keeps_original_and_cleans_temporary() {
+    // 目标是已存在目录时 rename 必然失败：原文（目录）不动、临时文件被清理。
+    let dir = temp_path("atomic-write-failure");
+    std::fs::create_dir_all(&dir).unwrap();
+    let target_dir = dir.join("occupied.md");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(target_dir.join("keep.txt"), b"keep").unwrap();
+
+    assert!(atomic_write_bytes(&target_dir, b"new content").is_err());
+
+    assert_eq!(std::fs::read(target_dir.join("keep.txt")).unwrap(), b"keep");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap()
+      .filter_map(|entry| entry.ok())
+      .filter(|entry| entry.file_name().to_string_lossy().contains("folia-tmp"))
+      .collect();
+    assert!(leftovers.is_empty(), "failed write must clean its temporary file");
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn atomic_write_creates_new_file() {
+    let dir = temp_path("atomic-write-new");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fresh.docx");
+    write_export_bytes(&path, b"docx-bytes").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"docx-bytes");
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  // Unix basename limits are measured in bytes. Use ordinary legal names
+  // of 254/255 bytes (including extension); the direct initial write proves
+  // the test filesystem accepts each basename.
+  #[cfg(unix)]
+  #[test]
+  fn atomic_write_long_ascii_and_chinese_document_names() {
+    let dir = temp_path("atomic-write-long-document");
+    std::fs::create_dir_all(&dir).unwrap();
+    let keep = dir.join("neighbor.md");
+    std::fs::write(&keep, b"neighbor").unwrap();
+
+    let names = [
+      format!("{}.md", "a".repeat(251)),
+      format!("{}.md", "b".repeat(252)),
+      format!("{}ab.md", "证".repeat(83)),
+      format!("{}.md", "据".repeat(84)),
+    ];
+    for name in &names {
+      assert!(matches!(name.len(), 254 | 255));
+      let path = dir.join(name);
+      std::fs::write(&path, b"before").unwrap();
+      write_opened_document(path.to_string_lossy().into_owned(), "after".into()).unwrap();
+      assert_eq!(std::fs::read(&path).unwrap(), b"after");
+      write_opened_document(path.to_string_lossy().into_owned(), "again".into()).unwrap();
+      assert_eq!(std::fs::read(&path).unwrap(), b"again");
+    }
+    assert_eq!(std::fs::read(&keep).unwrap(), b"neighbor");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len() + 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn atomic_write_long_docx_export_names() {
+    let dir = temp_path("atomic-write-long-export");
+    std::fs::create_dir_all(&dir).unwrap();
+    let names = [
+      format!("{}.docx", "c".repeat(249)),
+      format!("{}.docx", "d".repeat(250)),
+      format!("{}.docx", "证".repeat(83)),
+      format!("{}x.docx", "据".repeat(83)),
+    ];
+    for name in &names {
+      assert!(matches!(name.len(), 254 | 255));
+      let path = dir.join(name);
+      // Establish that the basename itself is legal on this filesystem.
+      std::fs::write(&path, b"probe").unwrap();
+      std::fs::remove_file(&path).unwrap();
+      write_export_bytes(&path, b"new export").unwrap();
+      assert_eq!(std::fs::read(&path).unwrap(), b"new export");
+      write_export_bytes(&path, b"updated export").unwrap();
+      assert_eq!(std::fs::read(&path).unwrap(), b"updated export");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
