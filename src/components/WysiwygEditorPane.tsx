@@ -20,6 +20,7 @@ import {
 } from '../services/remoteImageLoadService';
 import { classifyDocumentLink, openExternalUrl, resolveRelativeDocumentPath } from '../services/urlOpener';
 import { diagnosticLog } from '../services/diagnosticLog';
+import { scrollToDocumentAnchor } from '../services/documentAnchorService';
 import { repairSplitWrapperHtmlIrPreviews, repairSvgIrPreviewsFromMarkdown, sanitizeVditorIrHtml } from '../services/vditorIrSanitizeService';
 import { useImageAssetStore } from '../context/useImageAssetStore';
 import {
@@ -1164,9 +1165,7 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
             if (!url) return;
             const kind = classifyDocumentLink(url);
             if (kind === 'anchor') {
-              let id = url.slice(1);
-              try { id = decodeURIComponent(id); } catch { /* 保留原始 id */ }
-              [...(hostRef.current?.querySelectorAll('[id]') ?? [])].find((el) => el.id === id)?.scrollIntoView({ block: 'start' });
+              scrollToDocumentAnchor(hostRef.current?.querySelector('.vditor-ir .vditor-reset'), url);
               return;
             }
             if (kind === 'relative-document') {

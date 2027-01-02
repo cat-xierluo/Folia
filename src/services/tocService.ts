@@ -1,4 +1,5 @@
 import type { TocItem } from '../types/document';
+import { bindHeadingTocId, unbindHeadingTocId } from './documentAnchorService';
 
 export interface MarkdownTocItem extends TocItem {
   position: number;
@@ -99,8 +100,8 @@ export function findMarkdownHeadingPosition(source: string, targetIndex: number)
  */
 export function bindRenderedTocHeadings(root: ParentNode, toc: TocItem[]): HTMLElement[] {
   root.querySelectorAll<HTMLElement>('[data-folia-toc-anchor="true"]').forEach((heading) => {
+    unbindHeadingTocId(heading);
     heading.removeAttribute('data-folia-toc-anchor');
-    heading.removeAttribute('id');
   });
 
   const headings = Array.from(root.querySelectorAll<HTMLElement>(EDITOR_HEADING_SELECTOR))
@@ -109,7 +110,7 @@ export function bindRenderedTocHeadings(root: ParentNode, toc: TocItem[]): HTMLE
   headings.forEach((heading, index) => {
     const item = toc[index];
     if (!item) return;
-    heading.id = item.id;
+    bindHeadingTocId(heading, item.id, 'ir');
     heading.setAttribute('data-folia-toc-anchor', 'true');
   });
 

@@ -10,6 +10,7 @@ import { createHtmlReadingPreviewHtml } from '../services/htmlReadingPreviewServ
 import { resolveLocalImages } from '../services/localImageResolver';
 import { classifyDocumentLink, openExternalUrl, resolveRelativeDocumentPath } from '../services/urlOpener';
 import { diagnosticLog } from '../services/diagnosticLog';
+import { bindHeadingTocId, scrollToDocumentAnchor } from '../services/documentAnchorService';
 import { prepareMarkdownForVditorPreview } from '../services/markdownSvgPreviewService';
 import { CJK_STRONG_PREVIEW_RENDERERS } from '../services/cjkStrongCompatibility';
 
@@ -55,7 +56,7 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
     if (renderMode === 'html') {
       el.innerHTML = createHtmlReadingPreviewHtml(deferredSource);
       void resolveLocalImages(el, filePath);
-      applyTocIds(el, deferredTocIds);
+      applyTocIds(el, deferredTocIds, renderMode);
       return;
     }
 
@@ -112,7 +113,7 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
           // 这里只负责本地图片与 toc id 注入（两者不受 sanitize 影响）。
           void resolveLocalImages(el, filePath);
           if (deferredTocIds.length === 0) return;
-          applyTocIds(el, deferredTocIds);
+          applyTocIds(el, deferredTocIds, renderMode);
         },
       });
     });
@@ -135,9 +136,7 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
       const kind = classifyDocumentLink(href);
       if (kind === 'anchor') {
         // 页内锚点：滚动到目标标题，不送系统 opener。
-        let id = href.slice(1);
-        try { id = decodeURIComponent(id); } catch { /* 保留原始 id */ }
-        [...(shell?.querySelectorAll('[id]') ?? [])].find((el) => el.id === id)?.scrollIntoView({ block: 'start' });
+        scrollToDocumentAnchor(containerRef.current, href);
         return;
       }
       if (kind === 'relative-document') {
@@ -181,14 +180,14 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
   );
 }
 
-function applyTocIds(root: ParentNode, tocIds: TocItem[]): void {
+function applyTocIds(root: ParentNode, tocIds: TocItem[], renderMode: 'markdown' | 'html'): void {
   if (tocIds.length === 0) return;
 
-  const headings = root.querySelectorAll('h1, h2, h3, h4, h5, h6');
+  const headings = root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
   headings.forEach((heading, index) => {
     const tocItem = tocIds[index];
     if (tocItem) {
-      heading.id = tocItem.id;
+      bindHeadingTocId(heading, tocItem.id, renderMode);
     }
   });
 }
