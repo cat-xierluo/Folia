@@ -12,9 +12,16 @@ test('两个 CI job 都从 lockfile 取得绑定版本并检查装载', () => {
     assert.ok(install);
     assert.match(install, /node scripts\/ci-native-bindings\.mjs specs/);
     assert.match(install, /node scripts\/ci-native-bindings\.mjs verify/);
-    const commands = install.split('        run: |')[1];
-    assert.ok(commands.indexOf(' specs') < commands.indexOf('npm install'));
-    assert.ok(commands.indexOf(' verify') > commands.lastIndexOf('npm install'));
+    const commands = install.split('        run: |')[1].trim().split(/\r?\n/).map((line) => line.trim());
+    assert.deepEqual(commands, [
+      'node --test scripts/ci-native-bindings.test.mjs',
+      'bindings=$(node scripts/ci-native-bindings.mjs specs)',
+      'mapfile -t binding_specs <<< "$bindings"',
+      'npm ci --include=optional --no-audit --no-fund',
+      'git diff --exit-code -- package.json package-lock.json',
+      'node scripts/ci-native-bindings.mjs verify "${binding_specs[@]}"',
+    ]);
+    assert.doesNotMatch(install, /npm\s+install\b|--no-save/);
     assert.doesNotMatch(install, /binding-linux-x64-gnu@\d/);
   }
 });
