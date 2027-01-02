@@ -2,6 +2,12 @@
 
 ## 第一部分：决策记录
 
+### 2027-01-02 Linux/BSD D-Bus 依赖窄范围维护
+
+- **决策：** 依据 RustSec [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html)、[0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html)、[0741](https://rustsec.org/advisories/RUSTSEC-2026-0741.html)、[0752](https://rustsec.org/advisories/RUSTSEC-2026-0752.html) 的已发布修复版本，把现有 opener 依赖范围内的 zbus 锁定到 5.19.3、zvariant 锁定到 5.15.2，配套宏/名称/工具链依赖取满足官方版本约束的版本。
+- **范围：** 仅 Cargo.lock 版本级维护；不改变直接依赖声明、权限、运行时协议、开关、产品链接行为或项目 Rust 版本声明。维持原有 Linux/BSD 目标条件，macOS/Windows 依赖图保持原样。此轮不混入 Tauri / fs 或开发依赖的独立升级。
+- **边界：** 官方公告版本匹配不等同 Folia 产品实际可达性；不进行漏洞复现。仍有上游停维护提示与其他历史公告，本次只核对所列修复版本，原生桌面、平台运行及发布验收另行确认。
+
 
 ### 2027-01-02 Markdown 表格分隔行与数据行边界
 
