@@ -36,9 +36,18 @@ export function isMarkdownSeparator(line: string): boolean {
   return cells.length >= 1 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.trim()));
 }
 
+export function isMarkdownTableStart(header: string, delimiter: string): boolean {
+  return isMarkdownTableRow(header) &&
+    isMarkdownSeparator(delimiter) &&
+    splitMarkdownRow(header).length === splitMarkdownRow(delimiter).length;
+}
+
 export function parseMarkdownTableRows(lines: string[]): string[][] {
+  // 仅表头之后、且与表头列数一致的分隔行属于表格语法。正文中的
+  // "---"（例如未填写的占位值）和相同形态的表头都是实际数据。
+  const hasDelimiter = lines.length >= 2 && isMarkdownTableStart(lines[0], lines[1]);
   return lines
-    .filter((line) => !isMarkdownSeparator(line))
+    .filter((_, index) => !(hasDelimiter && index === 1))
     .map((line) => splitMarkdownRow(line));
 }
 
@@ -136,8 +145,10 @@ function splitMarkdownRow(line: string): string[] {
   const cells: string[] = [];
   let current = '';
   let escaped = false;
+  let trailingDelimiter = false;
 
   for (const char of line.trim()) {
+    trailingDelimiter = false;
     if (escaped) {
       current += char === '|' ? '|' : `\\${char}`;
       escaped = false;
@@ -152,6 +163,7 @@ function splitMarkdownRow(line: string): string[] {
     if (char === '|') {
       cells.push(current.trim());
       current = '';
+      trailingDelimiter = true;
       continue;
     }
 
@@ -162,7 +174,8 @@ function splitMarkdownRow(line: string): string[] {
   cells.push(current.trim());
 
   if (line.trimStart().startsWith('|')) cells.shift();
-  if (line.trimEnd().endsWith('|')) cells.pop();
+  // 行末转义的管道符属于单元格内容，并不是可选的表格外框。
+  if (trailingDelimiter) cells.pop();
 
   return cells;
 }
