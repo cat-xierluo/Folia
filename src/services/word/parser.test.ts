@@ -89,6 +89,22 @@ describe('parseLines', () => {
     expect(children.map((child) => (child as unknown as { rootKey: string }).rootKey)).toEqual(['w:tbl']);
   });
 
+  it('preserves preceding pipe text when a complete table starts on a later line', async () => {
+    const children = await parseLines(
+      ['| 正文 | 非表头 |', '| 事项 | 说明 |', '| --- | --- |', '| 证据 | 合同 |'].join('\n'),
+      getPreset(DEFAULT_PRESET_ID),
+    );
+    expect(children.map((child) => (child as unknown as { rootKey: string }).rootKey)).toEqual(['w:p', 'w:tbl']);
+  });
+
+  it('preserves pipe lines as paragraphs when the delimiter column count does not match the header', async () => {
+    const children = await parseLines(
+      ['| 事项 | 说明 |', '| --- |', '| 证据 | 合同 |'].join('\n'),
+      getPreset(DEFAULT_PRESET_ID),
+    );
+    expect(children.map((child) => (child as unknown as { rootKey: string }).rootKey)).toEqual(['w:p', 'w:p', 'w:p']);
+  });
+
   it('preserves markdown table surrounded by paragraphs', async () => {
     const children = await parseLines(
       [
