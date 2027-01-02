@@ -30,6 +30,7 @@ import { applyWithSuppression } from '../services/dirtySuppression';
 import type { EditorHistoryApi } from '../types/editor';
 import { installCjkStrongIrCompatibility, renderCjkStrongInIr } from '../services/cjkStrongCompatibility';
 import { installHeadingInputBoundary } from '../services/headingInputBoundary';
+import { installInlineStartInputBoundary } from '../services/inlineStartInputBoundary';
 
 type WysiwygEditorPaneProps = {
   source: string;
@@ -1472,6 +1473,7 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
           }, IR_MARKER_COLLAPSE_DELAY_MS);
         });
         const disconnectInput = installHeadingInputBoundary(irEl);
+        const disconnectInlineStart = installInlineStartInputBoundary(irEl);
         // 选区变化时立即按「选区是否仍在节点内」折叠：点击进入粗体保持展开，
         // 点走、方向键移出、选区跨段落时立刻收起，不等输入停顿定时器。
         const handleSelectionChange = () => {
@@ -1482,6 +1484,7 @@ export function WysiwygEditorPane({ source, onChange, onUserInput, flushInputRef
         disconnectHeadingGuardRef.current = () => {
           document.removeEventListener('selectionchange', handleSelectionChange);
           disconnectInput();
+          disconnectInlineStart();
           disconnectExpand();
         };
       }
