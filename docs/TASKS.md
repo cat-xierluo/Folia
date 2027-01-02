@@ -30,6 +30,22 @@
 
 ## 待处理
 
+### Linux/BSD D-Bus 依赖版本维护（2027-01-02）
+
+- **来源：** RustSec 2026-0724 / 0740 / 0741 / 0752 官方公告与上游 [zbus 5.19.3](https://github.com/z-galaxy/zbus/releases/tag/zbus-5.19.3)、[zvariant 5.15.2](https://github.com/z-galaxy/zbus/releases/tag/zvariant-5.15.2) 发布记录；原锁定 zbus 5.16.0、zvariant 5.12.0 均在受影响版本范围。只作版本级维护，不判定产品漏洞实际可达性。
+- [x] **候选：** 同主要版本 zbus 5.19.3、zvariant 5.15.2；配套 zbus_macros 5.19.3、zbus_names 4.3.4、zvariant_derive 5.15.0、zvariant_utils 4.2.1，以及官方约束必需的新传递依赖 syn 3.0.0、zcheapstr 1.0.0。保留原有 567 个共同锁定记录（版本、校验与依赖边完全一致）；新旧 zbus 系列 MSRV 均为 1.87，项目声明不改，也不宣称原锁或候选可用 Rust 1.77.2 整体编译。
+- [x] **依赖图验收：** 正常 Cargo 解析后保留主干已验证的非目标平台记录，实际 cargo metadata --locked --filter-platform 在 Linux x86_64、Windows x64、macOS arm64 对原锁和候选均通过，锁文件未再改写。Linux 仅上述依赖替换及 opener 关联边变化（406→408 可达包），Windows 338、macOS 340 可达包及 features/边完全相同；八个新版本归档 SHA-256 与官方 registry/锁校验一致。
+- [x] **云端验收：** 基准主干 105a6b07eb76fc8fbee418702f4cdb0327c633e8，实际官方 registry 校验、锁定依赖安装、类型检查、90 文件 / 1213 项单测、lint、Vite 生产构建（最大 JS chunk 372.74 kB）、Chromium 151 完整布局 E2E 58/58（3.2m）通过。隔离 Linux x86_64 Rust 1.101.0 与经核验 GTK/WebKit 开发依赖，cargo check --locked --offline --target x86_64-unknown-linux-gnu 退出 0（3m02s，4 项既有编译警告），锁文件保持原样。公开 npm 锁文件的官方生产依赖审计返回 0 条，包含开发依赖的整体审计仍有 17 条包级报告；不据此声称产品无其他风险。
+- [ ] **收口：** RustSec 中 zbus_names / zvariant / zvariant_derive 的三项维护状态提示仍保留；其他历史公告及 Tauri/fs、开发依赖另行复核。Linux/BSD 桌面真实 opener、macOS/Windows 原生运行和发布均未验证，不自动合并或发布。
+
+
+### Markdown 管道表格导出 DOCX 数据保真（2027-01-02）
+
+- **范围与复现：** 以合成表格对照实际 Lute 表格渲染与 DOCX XML：表头或正文中作为数据的横线占位值会被当作分隔行删除，行末转义管道符会被当作外框删除，连续管道文本可能被错误并入表格。
+- [x] **候选修复：** 仅把紧随合法表头且列数匹配的分隔行识别为表格语法，保留前置普通管道文本及后续数据行；区分行末真实分隔符与转义管道符。不改 HTML 表格行组、原生导出命令及预设结构。
+- [x] **云端验收：** 基准 `105a6b07eb76fc8fbee418702f4cdb0327c633e8`，原代码候选 tree `bab29a105ca5f27edc94c589a248ca51c0bea56a`。锁定依赖安装、类型检查、90 个测试文件 / 1221 项单测、lint、Vite 生产构建（最大 JS chunk 372.74 kB）、Chromium 151 完整 `e2e/layout-behavior.spec.ts` 58/58 通过。额外使用生产构建真实 Word 导出入口进行 3 项合成回归，原生保存 IPC 使用模拟，解压生成的 DOCX 核对表格数据和段落顺序，未写入原文；全部通过。隔离 Linux x86_64 Rust 1.101.0 及经核验的 GTK/WebKit 系统依赖，`cargo check --locked --offline --target x86_64-unknown-linux-gnu` 退出 0（1m12s，4 项编译警告）。
+- [ ] **收口：** 候选待 PR 审阅及托管 CI；未做 macOS/Windows 原生 WebView、系统保存对话框、实际写盘或 Word/WPS 打开与分页验收。不自动合并或发布。
+
 ### 最新 macOS 图标与标题栏修复（2026-12-30）
 
 - **来源与范围** 用户反馈最新版 macOS 的 Folia 应用图标外围出现一圈，重点复查图标、Dock、窗口标题栏。保留既有品牌视觉与原生窗口交互。

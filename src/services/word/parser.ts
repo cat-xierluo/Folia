@@ -23,7 +23,7 @@ import {
 import { getMarkdownStyle, getMarkdownStyleName, getStyle, mergeFont as mergeStyleFont } from './style-mapping';
 import {
   isMarkdownTableRow,
-  isMarkdownSeparator,
+  isMarkdownTableStart,
   createMarkdownTable,
   createHtmlTable,
 } from './table-handler';
@@ -268,16 +268,15 @@ async function parseMarkdownLines(content: string, config: PresetConfig, docPath
 
   const flushTable = () => {
     if (tableBuffer.length > 0) {
-      const hasSeparator = tableBuffer.some((l) => isMarkdownSeparator(l));
-      const dataRows = tableBuffer.filter(
-        (l) => isMarkdownTableRow(l) && !isMarkdownSeparator(l),
+      const start = tableBuffer.findIndex(
+        (line, index) => index + 1 < tableBuffer.length && isMarkdownTableStart(line, tableBuffer[index + 1]),
       );
-      if (hasSeparator && dataRows.length >= 1) {
-        paragraphs.push(createMarkdownTable(tableBuffer, config));
-      } else {
-        for (const tl of tableBuffer) {
-          paragraphs.push(addParagraph(tl, config));
-        }
+      // 连续管道行中，合法表格可能从中间才开始。此前的行仍为正文。
+      for (const tl of start < 0 ? tableBuffer : tableBuffer.slice(0, start)) {
+        paragraphs.push(addParagraph(tl, config));
+      }
+      if (start >= 0) {
+        paragraphs.push(createMarkdownTable(tableBuffer.slice(start), config));
       }
       tableBuffer = [];
     }
