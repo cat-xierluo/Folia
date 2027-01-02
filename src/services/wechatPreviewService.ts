@@ -1,3 +1,4 @@
+import { extractPlainTextFromSafeHtml } from './htmlExportPlainText';
 import {
   DEFAULT_HTML_EXPORT_PRESET_ID,
   HTML_EXPORT_ARTICLE_CLASS,
@@ -1040,19 +1041,6 @@ export function sanitizeWechatRenderedHtml(renderedHtml: string): string {
 export function wrapWechatArticleHtml(renderedHtml: string): string {
   const sanitized = sanitizeWechatRenderedHtml(renderedHtml);
   return `<section class="${WECHAT_ARTICLE_CLASS}">${sanitized}</section>`;
-}
-
-function extractPlainTextFromSafeHtml(safeHtml: string): string {
-  const container = document.createElement('div');
-  container.innerHTML = safeHtml;
-  container.querySelectorAll('br').forEach((element) => {
-    element.replaceWith(document.createTextNode('\n'));
-  });
-  container.querySelectorAll('section, div, p, h1, h2, h3, h4, h5, h6, blockquote, li, pre, tr, th, td').forEach((element) => {
-    element.before(document.createTextNode(' '));
-    element.after(document.createTextNode(' '));
-  });
-  return (container.textContent ?? '').replace(/\s+/g, ' ').trim();
 }
 
 export function createHtmlExportResult(
