@@ -9,6 +9,7 @@ All notable changes of this project will be documented in this file.
 - 更新 Linux/BSD opener 所用的 D-Bus 依赖锁定版本，纳入上游已发布的维护修复，保留现有平台依赖关系。
 - macOS 新版图标使用系统原生图标资源目录，修复 Dock / Finder 图标被额外灰色底板包裹、字标过小的问题。
 - 调整 macOS 主窗口和分离窗口的原生红黄绿按钮垂直位置，与顶部工具栏中心对齐。
+- Word 导出仅将表头后列数匹配的 Markdown 分隔行作为表格语法；保留正文或表头中的横线占位值、行末转义管道符，以及表格前的普通管道文本，避免静默丢内容或误并入表格。
 
 ## [0.8.9] - 2026-12-30
 

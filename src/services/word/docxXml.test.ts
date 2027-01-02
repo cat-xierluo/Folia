@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { JSDOM } from 'jsdom';
 import JSZip from 'jszip';
+import 'vditor/dist/js/lute/lute.min.js';
 import { describe, expect, it } from 'vitest';
 
 // 为 docx 解析链路提供最小 DOM。仅本文件作用域，不影响其他测试。
@@ -72,6 +73,34 @@ function allXmlAttrs(xml: string, tag: string, attr: string): string[] {
 }
 
 describe('markdownToDocx XML output', () => {
+  // Lute is the actual preview renderer. Alignment syntax only belongs to the
+  // table's header-delimiter position; identical text elsewhere is real content.
+  const wordNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const Lute = (globalThis as unknown as { Lute: { New(): { Md2HTML(source: string): string } } }).Lute;
+  it.each([
+    { name: 'multi-column placeholder body row', lines: ['| 事项 | 说明 |', '| --- | --- |', '| --- | --- |', '| 完成 | 已核对 |'], expected: [['事项', '说明'], ['---', '---'], ['完成', '已核对']] },
+    { name: 'single-column placeholder body row', lines: ['| 状态 |', '| :---: |', '| --- |'], expected: [['状态'], ['---']] },
+    { name: 'separator-shaped header as content', lines: ['| --- | --- |', '| --- | --- |', '| 证据 | 合同 |'], expected: [['---', '---'], ['证据', '合同']] },
+    { name: 'escaped terminal pipe in header without optional closing border', lines: ['| 事项 | 说明 \\|', '| --- | --- |', '| 证据 | 合同 |'], expected: [['事项', '说明 |'], ['证据', '合同']] },
+    { name: 'escaped terminal pipe in body without optional closing border', lines: ['| 事项 | 说明 |', '| --- | --- |', '| 证据 | 合同 \\|'], expected: [['事项', '说明'], ['证据', '合同 |']] },
+    { name: 'ordinary optional closing border', lines: ['| 事项 | 说明', '| --- | ---', '| 证据 | 合同'], expected: [['事项', '说明'], ['证据', '合同']] },
+  ])('preserves actual preview table rows during DOCX output ($name)', async ({ lines, expected }) => {
+    const markdown = lines.join('\n');
+    const preview = document.createElement('div');
+    preview.innerHTML = Lute.New().Md2HTML(markdown);
+    const previewRows = Array.from(preview.querySelectorAll('tr')).map((row) =>
+      Array.from(row.querySelectorAll('th, td')).map((cell) => cell.textContent));
+    expect(previewRows).toEqual(expected);
+
+    const xml = new DOMParser().parseFromString(await readDocumentXml(markdown), 'application/xml');
+    const tables = xml.getElementsByTagNameNS(wordNs, 'tbl');
+    expect(tables).toHaveLength(1);
+    const rows = Array.from(tables[0].getElementsByTagNameNS(wordNs, 'tr')).map((row) =>
+      Array.from(row.getElementsByTagNameNS(wordNs, 'tc')).map((cell) =>
+        Array.from(cell.getElementsByTagNameNS(wordNs, 't')).map((node) => node.textContent).join('')));
+    expect(rows).toEqual(expected);
+  });
+
   it('preserves key merge and header nodes for legal HTML tables', async () => {
     const markdown = readFileSync(
       join(process.cwd(), 'fixtures', 'legal-html-tables', 'evidence-directory.md'),
