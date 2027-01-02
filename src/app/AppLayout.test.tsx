@@ -198,6 +198,51 @@ describe('AppLayout update flow', () => {
     expect(fileServiceMock.openPath).toHaveBeenCalledWith('/synthetic/requested.md', 'UTF-8');
   });
 
+  for (const first of ['window', 'tab'] as const) {
+    it(`keeps the first ${first} close confirmation when a second close arrives`, async () => {
+      localStorage.clear();
+      updateSettings({ autoSave: false, reopenLastFile: true });
+      const draft: OpenedFile = { path: '', name: 'draft.md', content: '# Draft', lastSavedContent: '', dirty: true, fileType: 'markdown' };
+      saveSession({ tabs: [{ id: 'draft', file: draft, editorMode: 'source', rightPanelMode: 'none', draftPersisted: true, isPlaceholder: false }], activeTabId: 'draft', recentFiles: [] });
+      await act(async () => { root.render(<AppLayout />); });
+      await act(async () => { await vi.dynamicImportSettled(); });
+      const callback = tauriEventMock.listen.mock.calls.find(([name]) => name === 'request:confirm-close')?.[1] as ((event: { payload: { label: string } }) => Promise<void>) | undefined;
+      expect(callback).toBeTypeOf('function');
+      const requestWindowClose = () => { void callback!({ payload: { label: 'main' } }); };
+      const requestTabClose = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true, bubbles: true }));
+      await act(async () => {
+        if (first === 'window') requestWindowClose();
+        else requestTabClose();
+      });
+      expect(host.querySelector('.confirm-close-dialog')).not.toBeNull();
+      // A second close request must not steal the existing confirmation's resolver.
+      await act(async () => {
+        if (first === 'window') requestTabClose();
+        else requestWindowClose();
+      });
+      if (first === 'tab') {
+        // The original tab dialog's discard closes only the tab, never the window.
+        await act(async () => { host.querySelector<HTMLButtonElement>('.confirm-close-dialog .danger-action-button')!.click(); });
+        expect(host.querySelector('.confirm-close-dialog')).toBeNull();
+        expect(host.querySelector('.tabbar-tab [data-dirty]')).toBeNull();
+        expect(tauriCoreMock.invoke).not.toHaveBeenCalledWith('confirm_close');
+        await act(async () => { requestWindowClose(); });
+        expect(tauriCoreMock.invoke).toHaveBeenCalledWith('confirm_close');
+        return;
+      }
+      await act(async () => { host.querySelector<HTMLButtonElement>('.confirm-close-dialog .secondary-action-button')!.click(); });
+      expect(host.querySelector('.confirm-close-dialog')).toBeNull();
+      expect(host.querySelector('.tabbar-tab [data-dirty]')).not.toBeNull();
+      expect(tauriCoreMock.invoke).not.toHaveBeenCalledWith('confirm_close');
+      // Cancellation must release the actual window-close flow, including its re-entry gate.
+      await act(async () => { requestWindowClose(); });
+      expect(host.querySelector('.confirm-close-dialog')).not.toBeNull();
+      await act(async () => { host.querySelector<HTMLButtonElement>('.confirm-close-dialog .danger-action-button')!.click(); });
+      expect(tauriCoreMock.invoke).toHaveBeenCalledWith('confirm_close');
+      expect(fileServiceMock.saveFile).not.toHaveBeenCalled();
+    });
+  }
+
   // #179：真实 useSession/reducer；只延迟 IO，验证晚返回不会替换新打开的标签。
   for (const mode of ['manual', 'autosave', 'saveAs'] as const) {
     it(`#179 ${mode}: saving A then opening B keeps both documents bound to their tabs`, async () => {
