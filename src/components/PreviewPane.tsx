@@ -8,7 +8,9 @@ import { resolvePreviewFontFamily, resolvePreviewHeadingFontFamily, resolvePrevi
 import { VDITOR_PREVIEW_I18N } from '../services/vditorPreviewConfig';
 import { createHtmlReadingPreviewHtml } from '../services/htmlReadingPreviewService';
 import { resolveLocalImages } from '../services/localImageResolver';
-import { openExternalUrl } from '../services/urlOpener';
+import { classifyDocumentLink, openExternalUrl, resolveRelativeDocumentPath } from '../services/urlOpener';
+import { diagnosticLog } from '../services/diagnosticLog';
+import { bindHeadingTocId, scrollToDocumentAnchor } from '../services/documentAnchorService';
 import { prepareMarkdownForVditorPreview } from '../services/markdownSvgPreviewService';
 import { CJK_STRONG_PREVIEW_RENDERERS } from '../services/cjkStrongCompatibility';
 
@@ -18,9 +20,11 @@ type PreviewPaneProps = {
   wideTables?: boolean;
   renderMode?: 'markdown' | 'html';
   filePath?: string;
+  /** 相对 Markdown 链接的应用内打开回调（外壳接线后启用；未接线时拦截不送系统）。 */
+  onOpenRelativeDocument?: (path: string) => void;
 };
 
-export function PreviewPane({ source, tocIds, wideTables = false, renderMode = 'markdown', filePath }: PreviewPaneProps) {
+export function PreviewPane({ source, tocIds, wideTables = false, renderMode = 'markdown', filePath, onOpenRelativeDocument }: PreviewPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const localMediaWarning = useLocalMediaWarning(containerRef, filePath);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -52,7 +56,7 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
     if (renderMode === 'html') {
       el.innerHTML = createHtmlReadingPreviewHtml(deferredSource);
       void resolveLocalImages(el, filePath);
-      applyTocIds(el, deferredTocIds);
+      applyTocIds(el, deferredTocIds, renderMode);
       return;
     }
 
@@ -109,7 +113,7 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
           // 这里只负责本地图片与 toc id 注入（两者不受 sanitize 影响）。
           void resolveLocalImages(el, filePath);
           if (deferredTocIds.length === 0) return;
-          applyTocIds(el, deferredTocIds);
+          applyTocIds(el, deferredTocIds, renderMode);
         },
       });
     });
@@ -129,12 +133,28 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
       const href = anchor.getAttribute('href');
       if (!href) return;
       e.preventDefault();
-      void openExternalUrl(href);
+      const kind = classifyDocumentLink(href);
+      if (kind === 'anchor') {
+        // 页内锚点：滚动到目标标题，不送系统 opener。
+        scrollToDocumentAnchor(containerRef.current, href);
+        return;
+      }
+      if (kind === 'relative-document') {
+        const resolved = resolveRelativeDocumentPath(href, filePath);
+        if (resolved && onOpenRelativeDocument) onOpenRelativeDocument(resolved);
+        else diagnosticLog.record('link-blocked');
+        return;
+      }
+      if (kind === 'blocked') {
+        diagnosticLog.record('link-blocked');
+        return;
+      }
+      void openExternalUrl(href).catch(() => { /* 已记诊断，不抛 unhandled rejection */ });
     }
 
     shell.addEventListener('click', handleClick);
     return () => shell.removeEventListener('click', handleClick);
-  }, []);
+  }, [filePath, onOpenRelativeDocument]);
 
   return (
     <div
@@ -160,14 +180,14 @@ export function PreviewPane({ source, tocIds, wideTables = false, renderMode = '
   );
 }
 
-function applyTocIds(root: ParentNode, tocIds: TocItem[]): void {
+function applyTocIds(root: ParentNode, tocIds: TocItem[], renderMode: 'markdown' | 'html'): void {
   if (tocIds.length === 0) return;
 
-  const headings = root.querySelectorAll('h1, h2, h3, h4, h5, h6');
+  const headings = root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
   headings.forEach((heading, index) => {
     const tocItem = tocIds[index];
     if (tocItem) {
-      heading.id = tocItem.id;
+      bindHeadingTocId(heading, tocItem.id, renderMode);
     }
   });
 }

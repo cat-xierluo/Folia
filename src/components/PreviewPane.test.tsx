@@ -139,6 +139,24 @@ describe('PreviewPane sanitize 加固 (ISS-169)', () => {
     sanitizeSpy.mockRestore();
   });
 
+
+  it('keeps renderer heading aliases in the preview after TOC id replacement', async () => {
+    await act(async () => {
+      root.render(<PreviewPane source="# Appendix" tocIds={[{ level: 1, text: 'Appendix', id: 'toc-0' }]} />);
+      await flushPromises();
+    });
+    const call = previewCalls[0];
+    call.element.innerHTML = '<a href="#appendix">Jump</a><h1 id="Appendix">Appendix</h1>';
+    const heading = call.element.querySelector('h1')!;
+    heading.scrollIntoView = vi.fn();
+    await act(async () => { call.options.after?.(); await flushPromises(); });
+    expect(heading.id).toBe('toc-0');
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+    call.element.querySelector('a')!.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(heading.scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
+  });
+
   // 用户报告回归（v0.7.0）+ WysiwygEditorPane 对称修复：切换外观（深浅色）
   // 预览面不应整面重渲。preview.theme.current 在 path:'' 下是死配置（vditor
   // setContentTheme 直接 return，mermaidRender 读 mode）——主题切换在预览面

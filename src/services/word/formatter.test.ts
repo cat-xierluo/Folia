@@ -59,6 +59,15 @@ describe('createFormattedRuns', () => {
     expect(hasDocxNode(codeRun, 'w:shd')).toBe(false);
   });
 
+  it('非白名单协议链接降级为纯文本，不写入 ExternalHyperlink', () => {
+    for (const url of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x']) {
+      const runs = createFormattedRuns(`[点我](${url})`, getPreset('legal'));
+      expect(runs.some((run) => (run as unknown as { rootKey: string }).rootKey === 'w:externalHyperlink')).toBe(false);
+      expect(JSON.stringify(runs)).toContain('点我');
+      expect(JSON.stringify(runs)).not.toContain(url);
+    }
+  });
+
   it('converts markdown links to native Word external hyperlinks', () => {
     const runs = createFormattedRuns(
       '协作来源：[技术交底稿](https://example.com/wiki?id=1)',

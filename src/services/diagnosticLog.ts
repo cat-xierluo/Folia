@@ -2,7 +2,7 @@ import type { OpenedFile } from '../types/document';
 
 export const DIAGNOSTIC_EVENT_LIMIT = 500;
 export const DIAGNOSTIC_ID_LIMIT = 128;
-const EVENTS = ['tab-open', 'file-result', 'file-applied', 'tab-active', 'read-start', 'read-complete', 'read-error', 'editor-source', 'editor-ready', 'editor-input', 'editor-error', 'save-start', 'save-complete', 'save-cancelled', 'save-error', 'io-error', 'export-complete', 'export-error', 'update-check'] as const;
+const EVENTS = ['tab-open', 'file-result', 'file-applied', 'tab-active', 'read-start', 'read-complete', 'read-error', 'editor-source', 'editor-ready', 'editor-input', 'editor-error', 'save-start', 'save-complete', 'save-cancelled', 'save-error', 'io-error', 'export-complete', 'export-error', 'update-check', 'link-blocked', 'link-open-error'] as const;
 type EventName = typeof EVENTS[number];
 /** ISS-227：自动更新检查的终态/重试枚举——白名单构造，不记录原始错误文本。 */
 const UPDATE_OUTCOMES = ['available', 'not-available', 'unsupported', 'error-retrying', 'error-final'] as const;
